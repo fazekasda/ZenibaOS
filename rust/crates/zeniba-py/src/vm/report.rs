@@ -18,7 +18,7 @@ use crate::exception::text::{self, Cursor, ERRNO_PARTS, Part, Shown, Spent};
 use crate::exception::{self, trace};
 use crate::heap::Heap;
 use crate::object::{self, Object, static_object};
-use crate::{Error, Fault, Value, opcode};
+use crate::{Error, Fault, ReportPart, Value, opcode};
 
 /// The pieces of the line of one traceback entry.
 const PIECES: usize = 7;
@@ -140,12 +140,13 @@ impl Vm<'_> {
                 report.links += 1;
                 continue;
             }
-            let Some(part) = self.report_part(raised, &report)? else {
+            let Some((part, field)) = self.report_part(raised, &report)? else {
                 break true;
             };
             if self.fuel == 0 {
                 break false;
             }
+            self.context().host.report_part(field);
             if text::write_part(&mut self.context(), part, &mut report.cursor)? {
                 report.part += 1;
                 report.cursor = Cursor::default();
@@ -175,23 +176,34 @@ impl Vm<'_> {
     }
 
     /// The piece of the report that is next.
-    fn report_part(&mut self, raised: Value, report: &Report) -> Result<Option<Part>, Fault> {
+    fn report_part(
+        &mut self,
+        raised: Value,
+        report: &Report,
+    ) -> Result<Option<(Part, ReportPart)>, Fault> {
         let (shown, before) = (report.shown, report.before);
         let lines = traceback_len(&self.heap, raised)?;
         let Some(n) = report.part.checked_sub(lines) else {
-            return traceback_part(&self.heap, raised, report.part).map(Some);
+            let part = traceback_part(&self.heap, raised, report.part)?;
+            let field = match report.part.checked_sub(1).map(|at| at % PIECES) {
+                Some(0) => ReportPart::Frame,
+                Some(1) => ReportPart::File,
+                Some(3) => ReportPart::Line,
+                _ => ReportPart::Other,
+            };
+            return Ok(Some((part, field)));
         };
         Ok(match n {
-            0 => Some(class_name(&self.heap, raised)?),
-            1 => Some(Part::Lit(b": ")),
+            0 => Some((class_name(&self.heap, raised)?, ReportPart::Class)),
+            1 => Some((Part::Lit(b": "), ReportPart::Other)),
             _ => {
                 let context = self.context();
                 let at = (n - 2).checked_sub(before).ok_or(Fault::Corrupt)?;
                 match text::part(&context, shown, at)? {
-                    Some(part) => Some(part),
+                    Some(part) => Some((part, ReportPart::Message)),
                     // One line end behind the last part of the message.
                     None if at == 0 || text::part(&context, shown, at - 1)?.is_some() => {
-                        Some(Part::Lit(b"\n"))
+                        Some((Part::Lit(b"\n"), ReportPart::Other))
                     }
                     None => None,
                 }

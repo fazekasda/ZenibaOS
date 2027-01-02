@@ -44,6 +44,7 @@ use zeniba_pyapi::MODULES;
 use zeniba_pyapi::app::{AppFiles, Found, Remote};
 use zeniba_pyapi::owner::{self, Did, Owner, Report, Shared, To};
 use zeniba_pyapi::runner::{Platform, ProcessHost, Program, Runner};
+use zeniba_pyapi::whole::Whole;
 use zeniba_ui::{
     Answer as Pressed, Command, Event, Frame, Input, Rank, Short, Source, SystemNotice, SystemPage,
     home_ends,
@@ -196,6 +197,7 @@ unsafe fn load(
             files,
             folder,
             slot: process.slot(),
+            output: Whole::new(),
         };
         let host = (*memory.hosts.add(at)).write(ProcessHost::new(badge));
         (
@@ -216,6 +218,8 @@ pub struct Badge {
     files: AppFiles<&'static mut Remote>,
     folder: &'static str,
     slot: Slot,
+    /// Of what the program writes.
+    output: Whole,
 }
 
 /// Notices of background processes, for the supervisor to hand to the screen.
@@ -224,7 +228,7 @@ static NOTICES: Channel<CriticalSectionRawMutex, (Source, SystemNotice, Micros),
     Channel::new();
 
 /// The error page of the foreground process that failed last, made by its
-/// owner from the end of the traceback. The supervisor shows it if it is that
+/// owner from the facts of the failure. The supervisor shows it if it is that
 /// of the process it asks a page for.
 static FAILED: Mutex<CriticalSectionRawMutex, RefCell<Option<(ProcessId, SystemPage)>>> =
     Mutex::new(RefCell::new(None));
@@ -235,6 +239,11 @@ fn class_of(cause: Cause) -> &'static str {
         Cause::ArenaFull => "MemoryError",
         _ => "Error",
     }
+}
+
+/// The page of a failure of which nothing is known but its cause.
+fn bare_page(folder: &str, cause: Cause) -> SystemPage {
+    SystemPage::error(folder, class_of(cause), "", "", 0)
 }
 
 /// Keeps the page of a foreground process that has just failed.
@@ -251,15 +260,22 @@ fn keep_page(owner: &mut Owner<'static, Badge, 2>, report: Report) {
     let Some(folder) = runner.host().map(|host| host.platform.folder) else {
         return;
     };
-    let page = SystemPage::traceback(folder, runner.error_text(), class_of(cause));
+    let page = match runner.facts() {
+        Some(failure) => SystemPage::error(
+            folder,
+            failure.class.as_str(),
+            failure.message.as_str(),
+            failure.file.as_str(),
+            failure.line,
+        ),
+        None => bare_page(folder, cause),
+    };
     FAILED.lock(|kept| *kept.borrow_mut() = Some((id, page)));
 }
 
 impl Platform for Badge {
     fn write(&mut self, bytes: &[u8]) {
-        if let Ok(text) = core::str::from_utf8(bytes) {
-            log!("{}", text);
-        }
+        self.output.take(bytes, |text| log!("{}", text));
     }
 
     fn close_handle(&mut self, _: u16, _: NonZeroU64) {}
@@ -749,9 +765,7 @@ impl System {
                             .take_if(|(of, _)| *of == process)
                             .map(|(_, page)| page)
                     });
-                    let page = kept.unwrap_or_else(|| {
-                        SystemPage::traceback(folder_of(app), &[], class_of(cause))
-                    });
+                    let page = kept.unwrap_or_else(|| bare_page(folder_of(app), cause));
                     log!("system: error page of {}", folder_of(app));
                     self.screen.push(Command::Show(page, serial));
                 }

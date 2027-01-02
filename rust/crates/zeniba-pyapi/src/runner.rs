@@ -15,10 +15,11 @@ use zeniba_core::{Ipc, ProcessId, Slot, Time, TimerId, WakeSet};
 use zeniba_py::compile::parser::Input;
 use zeniba_py::handle::PyClass;
 use zeniba_py::module::ModuleList;
-use zeniba_py::{Clock, Error, Fault, Files, Frame, Host, Status, Value, Vm, object};
+use zeniba_py::{Clock, Error, Fault, Files, Frame, Host, ReportPart, Status, Value, Vm, object};
 
 use crate::app::DriveWait;
 use crate::badge::zeniba::Events;
+use crate::failure::Failure;
 use crate::peers::{Outcome, abandon};
 use crate::process::{ProcessState, Short, WAITS, Wait, cancel};
 use crate::talk::ipc::{Call as CallHandle, Service, Subscription};
@@ -88,6 +89,7 @@ pub struct ProcessHost<P> {
     /// The start of the text has been written over.
     error_cut: bool,
     reporting: bool,
+    failure: Failure,
 }
 
 impl<P: Platform> ProcessHost<P> {
@@ -101,6 +103,7 @@ impl<P: Platform> ProcessHost<P> {
             error_len: 0,
             error_cut: false,
             reporting: false,
+            failure: Failure::EMPTY,
         }
     }
 
@@ -144,6 +147,7 @@ impl<P: Platform> Host for ProcessHost<P> {
     fn write(&mut self, bytes: &[u8]) {
         if self.reporting {
             self.keep_error(bytes);
+            self.failure.push(bytes);
         }
         self.platform.write(bytes);
     }
@@ -156,6 +160,12 @@ impl<P: Platform> Host for ProcessHost<P> {
             | <CallHandle as PyClass>::KIND
             | <Subscription as PyClass>::KIND => self.state.close_peer(number),
             _ => self.platform.close_handle(kind, number),
+        }
+    }
+
+    fn report_part(&mut self, part: ReportPart) {
+        if self.reporting {
+            self.failure.begin(part);
         }
     }
 
@@ -350,6 +360,12 @@ impl<'m, P: Platform> Runner<'m, P> {
 
     pub fn host(&mut self) -> Option<&mut ProcessHost<P>> {
         self.vm.host().as_any().downcast_mut()
+    }
+
+    /// The facts of the failure, `None` without one.
+    pub fn facts(&mut self) -> Option<&Failure> {
+        let failure = &self.host()?.failure;
+        (!failure.class.as_str().is_empty()).then_some(failure)
     }
 
     /// The end of the traceback of the failure, for the error page and the
@@ -586,6 +602,7 @@ impl<'m, P: Platform> Runner<'m, P> {
             host.error_from = 0;
             host.error_len = 0;
             host.error_cut = false;
+            host.failure = Failure::EMPTY;
             host.reporting = true;
         }
         self.stage = Stage::Reporting(cause);

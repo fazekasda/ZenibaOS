@@ -778,6 +778,12 @@ fn a_damaged_image_is_broken() {
         let mut one = One::of(Program::Image(image), ARENA_WORDS).unwrap();
         assert_eq!(one.end(), Turn::Finished(Err(Cause::Broken)), "{image:?}");
         assert_eq!(one.written(), one.text());
+        // No frame, so no place: the page shows what there is.
+        let placed = one
+            .runner
+            .facts()
+            .map(|facts| (facts.line, facts.file.as_str().len()));
+        assert!(placed.is_none_or(|placed| placed == (0, 0)), "{placed:?}");
     }
 }
 
@@ -1885,4 +1891,87 @@ fn a_call_from_outside_imports_what_the_program_is_importing() {
         }
     }
     assert!(together > 20, "{together}");
+}
+
+use std::string::String;
+
+/// The class, message, file and line that a program ends with.
+fn facts(source: &str) -> (String, String, String, u32) {
+    let mut one = One::new(source);
+    assert_eq!(one.end(), Turn::Finished(Err(Cause::Exception)));
+    let failure = one.runner.facts().expect("no facts");
+    (
+        failure.class.as_str().into(),
+        failure.message.as_str().into(),
+        failure.file.as_str().into(),
+        failure.line,
+    )
+}
+
+fn said(class: &str, message: &str, file: &str, line: u32) -> (String, String, String, u32) {
+    (class.into(), message.into(), file.into(), line)
+}
+
+#[test]
+fn the_facts_of_a_failure_are_not_read_from_its_text() {
+    // A message that looks like a line of a traceback.
+    let forged =
+        "x = 1\nraise ValueError('bad\\n  File \"wrong.py\", line 99\\nTypeError: fake')\n";
+    assert_eq!(
+        facts(forged),
+        said(
+            "ValueError",
+            "bad\n  File \"wrong.py\", line 99\nTypeError: fake",
+            "app.py",
+            2
+        )
+    );
+    // A message that is longer than the text that is kept.
+    let (class, message, file, line) = facts("raise KeyError('k' * 2000)\n");
+    assert_eq!(
+        (class.as_str(), file.as_str(), line),
+        ("KeyError", "app.py", 1)
+    );
+    assert_eq!(message, "k".repeat(260));
+    assert_eq!(
+        facts("raise OSError('a: b')\n"),
+        said("OSError", "a: b", "app.py", 1)
+    );
+    assert_eq!(
+        facts("raise ValueError('\\nsecond')\n"),
+        said("ValueError", "\nsecond", "app.py", 1)
+    );
+    assert_eq!(
+        facts("raise ValueError\n"),
+        said("ValueError", "", "app.py", 1)
+    );
+    let long = "class AVeryLongNameOfAnExceptionThatNoPageHasRoomFor_0123456789(Exception):\n    pass\nraise AVeryLongNameOfAnExceptionThatNoPageHasRoomFor_0123456789\n";
+    let (class, ..) = facts(long);
+    assert_eq!(
+        class,
+        "AVeryLongNameOfAnExceptionThatNoPageHasRoomFor_01234"
+    );
+    // Three bytes each: the start ends in the middle of one.
+    let (_, message, ..) = facts("raise ValueError('\u{20ac}' * 200)\n");
+    assert_eq!(message, "\u{20ac}".repeat(86));
+}
+
+#[test]
+fn a_failure_says_the_innermost_place_of_the_last_exception() {
+    let nested = "def f():\n    raise TypeError('inner')\n\nf()\n";
+    assert_eq!(facts(nested), said("TypeError", "inner", "app.py", 2));
+    let chained = "try:\n    raise KeyError(1)\nexcept KeyError:\n    raise ValueError('after')\n";
+    assert_eq!(facts(chained), said("ValueError", "after", "app.py", 4));
+    let (class, _, file, line) = facts("x = 1\ncompile('y = 1\\nz = = 2', 'other.py', 'exec')\n");
+    assert_eq!(
+        (class.as_str(), file.as_str(), line),
+        ("SyntaxError", "other.py", 2)
+    );
+}
+
+#[test]
+fn a_program_that_ends_well_has_no_facts() {
+    let mut one = One::new("print(1)\n");
+    assert_eq!(one.end(), Turn::Finished(Ok(())));
+    assert!(one.runner.facts().is_none());
 }

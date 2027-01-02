@@ -160,32 +160,6 @@ impl SystemPage {
         }
     }
 
-    /// The error page of a traceback as the VM writes it, of which the end is
-    /// enough. `class` is said if the text has no last line.
-    pub fn traceback(app: &str, text: &[u8], class: &str) -> Self {
-        let text = core::str::from_utf8(text).unwrap_or_default();
-        // The line of the error follows the last frame. Without a frame it is
-        // the last line.
-        let (mut place, mut said, mut last) = (None, None, None);
-        for line in text.lines().filter(|line| !line.is_empty()) {
-            if let Some(frame) = line.strip_prefix("  File \"") {
-                place = Some(frame);
-                said = None;
-            } else if place.is_some() && said.is_none() {
-                said = Some(line);
-            }
-            last = Some(line);
-        }
-        let said = said.or(last).unwrap_or(class);
-        let (class, message) = said.split_once(": ").unwrap_or((said, ""));
-        let (file, rest) = place
-            .and_then(|frame| frame.split_once("\", line "))
-            .unwrap_or_default();
-        let digits = rest.split(|c: char| !c.is_ascii_digit()).next();
-        let line = digits.and_then(|n| n.parse().ok()).unwrap_or(0);
-        Self::error(app, class, message, file, line)
-    }
-
     pub fn not_responding(app: &str) -> Self {
         Self::NotResponding {
             app: Short::new(app),
