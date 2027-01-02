@@ -175,7 +175,7 @@ The runner reads the number from the handle that the waiting frame keeps (`Vm::w
 
 ## The module `ipc`
 
-`talk` is the module and `peers` is what the runner serves for it: services, requests, topics and subscriptions of `zeniba-core`. Streams, buffers, offers and grants are not there yet.
+`talk` is the module and `peers` is what the runner serves for it: services, requests, topics and subscriptions of `zeniba-core`. Streams, shared buffers and their offers are below.
 
 - **Every call waits for the runner**, also `serve` and `publish`, which `Ipc` answers at once. So all access to `Ipc` is in `Runner::serve`, and the lock is not held while the program runs.
 - **Values** go as the codec of `zeniba-core` writes them, 512 bytes at most: `None`, `bool`, `int`, `float`, `str`, `bytes`, `list`, `tuple` (which arrives as a list) and `dict` with `str` keys, 8 deep.
@@ -214,6 +214,31 @@ The runner reads the number from the handle that the waiting frame keeps (`Vm::w
 - **A `write` takes turns** as a `read` does: only the wait on top moves bytes, so while a call of a function runs, a waiting `write` waits on. A call that closes the stream so ends the `write` with `OSError` before anything has gone, and a `write` that raises has sent nothing.
 - **`READY`** for a reading end: bytes wait, or the writer has ended and this was not told yet. A writing end is `ValueError` in `watch`, also one that has just come.
 - **Test:** `peers/tests.rs` is a seeded model of two processes that make, send, drop, time out, reply, end and collect, which after each step checks that the ends and the pool pages of `zeniba-core` are those of the model.
+
+## Shared buffers
+
+`ipc.buffer(size)` gives a `Buffer` of 1 to 262,144 bytes in the pool, which `write` appends to and `seal` ends. Sealed, its maker reads it with `view()` and offers it with `grant(to)`. `Pipes` keeps the buffers of a process by the numbers of their objects, 16 at most, which is what `zeniba-core` allows.
+
+- **A grant is an offer**, so the table above holds for it, with two differences: withdrawing or refusing it drops only the grant, and the maker's buffer stays. Nobody sees a death.
+- **The handle of a grant** in a message has its own kind, so `number_ends` counts ends and buffers apart, and refuses the whole message when either does not fit.
+- **A view** reads through `Host::read_shared`, outside a wait. A buffer that has just come may not be accepted yet, so the host commits first. The numbers of objects are never used again, so a view of a closed buffer raises `ValueError` and never shows another one.
+- **`write` takes turns** as `Stream.write` does, and one that raises has appended nothing.
+- **A buffer stays readable** when its maker ends, and is freed with its last handle.
+
+**Steps.** No call does all of a buffer in one step.
+
+| What | Work |
+| --- | --- |
+| `buffer(size)` | Takes up to 256 pages of the pool, clears nothing |
+| `write` | 512 bytes at most |
+| `seal`, `grant`, `size`, `len`, an item, a slice | The same for every size |
+| `close`, a collection | Gives back up to 256 pages |
+| The process ends | `close_all` of `zeniba-core` gives back all its pages, up to 512, in one step of the runner. Not measured on the badge |
+| `bytes(view)`, `bytearray(view)`, `extend`, `+=`, a store to a slice | Stepped by the VM. Each read of 512 bytes goes through the lock of `Ipc` |
+| Iteration, `sum`, `list` | One item in a step |
+| `==`, `str`, `decode`, `write` of a view, `97 in view` | `NotImplementedError`, nothing is read |
+| `b'ab' in view` | `False`, by iteration |
+| `hash`, `+` | `TypeError` |
 
 ## Apps
 
