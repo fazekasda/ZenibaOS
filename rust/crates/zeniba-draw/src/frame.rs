@@ -67,16 +67,15 @@ impl<'m> Frame<'m> {
         pixels.unwrap_or_default().as_chunks_mut().0
     }
 
-    /// The return of each of these is the number of pixels written.
-    pub fn clear(&mut self, colour: u16) -> usize {
+    pub fn clear(&mut self, colour: u16) {
         if self.low {
-            Canvas::new(self.low_rows_mut()).clear(colour)
+            Canvas::new(self.low_rows_mut()).clear(colour);
         } else {
-            Canvas::new(&mut self.memory[..]).clear(colour)
+            Canvas::new(&mut self.memory[..]).clear(colour);
         }
     }
 
-    pub fn fill_rect(&mut self, x: i32, y: i32, width: u32, height: u32, colour: u16) -> usize {
+    pub fn fill_rect(&mut self, x: i32, y: i32, width: u32, height: u32, colour: u16) {
         if self.low {
             Canvas::new(self.low_rows_mut()).fill_rect(x, y, width, height, colour)
         } else {
@@ -84,12 +83,23 @@ impl<'m> Frame<'m> {
         }
     }
 
-    pub fn text(&mut self, x: i32, y: i32, text: &str, scale: u32, colour: u16) -> usize {
+    pub fn text(&mut self, x: i32, y: i32, text: &str, scale: u32, colour: u16) {
         if self.low {
             Canvas::new(self.low_rows_mut()).text(x, y, text, scale, colour)
         } else {
             Canvas::new(&mut self.memory[..]).text(x, y, text, scale, colour)
         }
+    }
+
+    /// The pixels of a rectangle that lie inside the frame, which is what
+    /// filling it writes.
+    #[must_use]
+    pub fn clipped(&self, x: i64, y: i64, width: i64, height: i64) -> usize {
+        let inside = |at: i64, length: i64, size: usize| {
+            let end = at.saturating_add(length).clamp(0, size as i64);
+            usize::try_from(end - at.clamp(0, end)).unwrap_or(0)
+        };
+        inside(x, width, self.width()) * inside(y, height, self.height())
     }
 
     /// What goes to the panel.

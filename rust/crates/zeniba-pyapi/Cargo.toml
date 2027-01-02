@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 zeniba-core = { path = "../zeniba-core" }
+zeniba-draw = { path = "../zeniba-draw" }
 zeniba-macros = { path = "../zeniba-macros" }
 zeniba-py = { path = "../zeniba-py" }
 zeniba-store = { path = "../zeniba-store" }

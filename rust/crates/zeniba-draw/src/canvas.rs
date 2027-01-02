@@ -43,43 +43,35 @@ impl<'a, const W: usize> Canvas<'a, W> {
     }
 
     /// Every pixel of the rows.
-    pub fn clear(&mut self, colour: u16) -> usize {
+    pub fn clear(&mut self, colour: u16) {
         self.rows.as_flattened_mut().fill(colour);
-        self.rows.as_flattened().len()
     }
 
-    /// The number of pixels written.
-    pub fn fill_rect(&mut self, x: i32, y: i32, width: u32, height: u32, colour: u16) -> usize {
-        self.fill(x.into(), y.into(), width.into(), height.into(), colour)
+    pub fn fill_rect(&mut self, x: i32, y: i32, width: u32, height: u32, colour: u16) {
+        self.fill(x.into(), y.into(), width.into(), height.into(), colour);
     }
 
-    fn fill(&mut self, x: i64, y: i64, width: i64, height: i64, colour: u16) -> usize {
+    fn fill(&mut self, x: i64, y: i64, width: i64, height: i64, colour: u16) {
         let columns = span(x, width, self.left, W);
         let rows = span(y, height, self.top, self.rows.len());
-        let written = columns.len() * rows.len();
         for row in self.rows.get_mut(rows).unwrap_or_default() {
             if let Some(part) = row.get_mut(columns.clone()) {
                 part.fill(colour);
             }
         }
-        written
     }
 
     /// Draws `text` with its top left corner at `x`, `y`, each pixel of the
     /// font `scale` pixels wide and high. Only the pixels of the characters are
     /// written. A scale of 0 draws nothing. There are no lines: see
     /// [`text::lines`].
-    /// It looks at every character up to the right edge, also those left of
-    /// the picture: a caller with a text of any length limits it. The number of
-    /// pixels written is returned, which is the pixels of the picture at most.
-    pub fn text(&mut self, x: i32, y: i32, text: &str, scale: u32, colour: u16) -> usize {
+    pub fn text(&mut self, x: i32, y: i32, text: &str, scale: u32, colour: u16) {
         let size = i64::from(scale);
         let y = i64::from(y);
         let bottom = self.top.saturating_add(self.rows.len() as i64);
         if scale == 0 || y >= bottom || y + i64::from(GLYPH_H) * size <= self.top {
-            return 0;
+            return;
         }
-        let mut written = 0;
         let right = self.left.saturating_add(W as i64);
         // Stays below `right` plus one character, so it cannot overflow.
         let mut at = i64::from(x);
@@ -91,15 +83,13 @@ impl<'a, const W: usize> Canvas<'a, W> {
                 for (row, &bits) in (0..).zip(font::glyph(c)) {
                     for column in 0..i64::from(GLYPH_W) {
                         if bits & (0x10 >> column) != 0 {
-                            written +=
-                                self.fill(at + column * size, y + row * size, size, size, colour);
+                            self.fill(at + column * size, y + row * size, size, size, colour);
                         }
                     }
                 }
             }
             at += text::advance(scale) as i64;
         }
-        written
     }
 }
 

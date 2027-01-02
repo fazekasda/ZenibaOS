@@ -8,6 +8,7 @@ use core::num::NonZeroU64;
 
 use zeniba_core::{BUTTON_PRESS, BUTTON_RELEASE};
 use zeniba_core::{Ipc, ProcessId, Time, TimerId};
+use zeniba_draw::frame::Frame;
 
 use crate::peers::{Ask, Peers, abandon};
 
@@ -94,6 +95,9 @@ pub(crate) enum Wait {
         title: Short<NOTICE_TEXT>,
         text: Short<NOTICE_TEXT>,
     },
+    /// Until the app has the frame, after `present` once it has been handed
+    /// over and has come back.
+    Frame { operation: u32 },
 }
 
 impl Wait {
@@ -101,7 +105,8 @@ impl Wait {
         match *self {
             Self::Next { operation, .. }
             | Self::Ipc { operation, .. }
-            | Self::Notify { operation, .. } => operation,
+            | Self::Notify { operation, .. }
+            | Self::Frame { operation } => operation,
         }
     }
 }
@@ -180,8 +185,51 @@ impl Ticks {
     }
 }
 
+/// What the module `draw` has of the screen.
+#[derive(Default)]
+pub(crate) struct Screen {
+    /// While the app has it. The owner takes it out between two slices.
+    pub frame: Option<Frame<'static>>,
+    /// The `Frame` objects that are open.
+    open: u8,
+    /// `present` has been called, and the frame is not handed over yet.
+    pub present: bool,
+    /// `draw.frame` has been called, and the owner has not asked for the
+    /// frame yet.
+    pub wanted: bool,
+}
+
+impl Screen {
+    pub(crate) const fn new() -> Self {
+        Self {
+            frame: None,
+            open: 0,
+            present: false,
+            wanted: false,
+        }
+    }
+
+    /// A `Frame` object has been made.
+    pub(crate) fn open(&mut self) {
+        self.open = self.open.saturating_add(1);
+        self.wanted = true;
+    }
+
+    /// A `Frame` object was closed or collected.
+    pub(crate) fn close(&mut self) {
+        self.open = self.open.saturating_sub(1);
+    }
+
+    /// The program has a `Frame` and not the memory of it, so that it could not
+    /// draw.
+    pub(crate) fn away(&self) -> bool {
+        self.open > 0 && self.frame.is_none()
+    }
+}
+
 /// The state of the modules of one process. A new process gets a new one.
 pub struct ProcessState {
+    pub(crate) screen: Screen,
     /// The number of the function that runs when the process ends.
     pub on_exit: Option<u32>,
     /// The process has called `present` or taken an event.
@@ -211,6 +259,7 @@ pub struct ProcessState {
 impl ProcessState {
     pub(crate) const fn new() -> Self {
         Self {
+            screen: Screen::new(),
             on_exit: None,
             alive: false,
             foreground: true,
