@@ -157,7 +157,7 @@ fn both(run: &mut Run<'_>, model: &mut Model, step: Step) -> Result<Vec<Order>, 
         Step::Home(now) => Ok(supervisor.home(Time(now))),
         Step::Stop(id, now) => supervisor.stop(id, Time(now)).map_err(Fail::Error),
         Step::Pause(id) => supervisor.pause(id).map_err(Fail::Error),
-        Step::Resume(id) => supervisor.resume(id).map_err(Fail::Error),
+        Step::Resume(id) => supervisor.resume(id, Time(0)).map_err(Fail::Error),
         Step::Slice(id, slice, now) => supervisor.slice(id, slice, Time(now)).map_err(Fail::Error),
         Step::Answer(serial, answer, now) => supervisor
             .answer(ipc, serial, answer, Time(now))
@@ -498,7 +498,7 @@ fn a_replaced_process_ends_fully_before_the_new_one_starts() {
     let old = run.running(Place::Foreground, APP);
     assert_eq!(
         run.start(Place::Foreground, OTHER, 100),
-        Ok(vec![Order::Exit(old)])
+        Ok(vec![Order::Exit(old, Time(600))])
     );
     // A later start takes the place of the one that waits.
     assert_eq!(run.start(Place::Foreground, App(3), 110), Ok(vec![]));
@@ -604,7 +604,7 @@ fn a_pause_and_the_time_under_it_do_not_count() {
     assert!(run.busy(id, 0, 4000).is_empty());
     let _ = run.supervisor.pause(id).unwrap();
     assert!(run.busy(id, 5000, 10_000).is_empty());
-    let _ = run.supervisor.resume(id).unwrap();
+    let _ = run.supervisor.resume(id, Time(0)).unwrap();
     assert!(run.busy(id, 16_000, 4000).is_empty());
     assert!(page(&run.busy(id, 21_000, 0)).is_some());
 }
@@ -893,7 +893,7 @@ fn kind(order: &Order) -> usize {
     match order {
         Order::Load { .. } => 0,
         Order::Drop(_) => 1,
-        Order::Exit(_) => 2,
+        Order::Exit(..) => 2,
         Order::Pause(_) | Order::Resume(_) => 3,
         Order::ShowError { .. } => 4,
         Order::ShowNotResponding { .. } => 5,
@@ -1065,7 +1065,7 @@ fn on_exit_still_runs_after_the_program_has_ended() {
     let mut memory = Memory::new();
     let mut run = Run::new(&mut memory);
     let id = run.running(Place::Foreground, APP);
-    assert_eq!(run.finished(id, Ok(()), 0), [Order::Exit(id)]);
+    assert_eq!(run.finished(id, Ok(()), 0), [Order::Exit(id, Time(500))]);
     assert!(list(run.supervisor.home(Time(1))).is_empty());
     assert!(run.finished(id, Ok(()), 2).is_empty());
     assert_eq!(run.exited(id), [Order::Drop(id)]);
@@ -1182,4 +1182,47 @@ fn the_notice_stays_due_when_the_new_start_does_not_load() {
     }
     assert!(run.dropped(id).contains(&given_up));
     assert!(system_start(&mut run, APP, 9).is_err());
+}
+
+/// A report of a busy slice can come after what ended the count that it was
+/// part of.
+#[test]
+fn a_busy_report_from_before_counts_from_what_came_since() {
+    for what in ["resume", "wait", "sign of life"] {
+        let mut memory = Memory::new();
+        let mut run = Run::new(&mut memory);
+        let id = run.running(Place::Foreground, APP);
+        let busy = |run: &mut Run<'_>, at| {
+            let orders = run.supervisor.slice(id, Slice::Busy, Time(at)).unwrap();
+            list(orders)
+                .iter()
+                .any(|order| matches!(order, Order::ShowNotResponding { .. }))
+        };
+        match what {
+            "resume" => {
+                let _ = run.supervisor.pause(id).unwrap();
+                let _ = run.supervisor.resume(id, Time(20_000)).unwrap();
+            }
+            "wait" => {
+                assert!(!busy(&mut run, 0));
+                let orders = run.supervisor.slice(id, Slice::Busy, Time(5_000));
+                let serial = list(orders.unwrap()).iter().find_map(|order| match order {
+                    Order::ShowNotResponding { serial, .. } => Some(*serial),
+                    _ => None,
+                });
+                let ipc = &mut run.ipc;
+                let waited =
+                    run.supervisor
+                        .answer(ipc, serial.unwrap(), Answer::Wait, Time(20_000));
+                assert!(waited.is_ok());
+            }
+            // As when a job gives the process back.
+            _ => {
+                let _ = run.supervisor.slice(id, Slice::Alive, Time(20_000));
+            }
+        }
+        assert!(!busy(&mut run, 900), "{what}");
+        assert!(!busy(&mut run, 20_000 + NOT_RESPONDING_MS - 1), "{what}");
+        assert!(busy(&mut run, 20_000 + NOT_RESPONDING_MS), "{what}");
+    }
 }
