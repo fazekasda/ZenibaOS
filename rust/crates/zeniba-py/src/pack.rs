@@ -2,12 +2,16 @@
 //! Python, and the value that such a walk was made of. Neither recurses.
 
 use crate::bind::Py;
+use crate::dict::Stretch;
 use crate::heap::Kind;
 use crate::string::{self, Text};
 use crate::{Error, Fault, Refused, Value, dict, float, int, list, seq};
 
 /// Containers inside one another, counting the outermost.
 pub const DEPTH: usize = 8;
+/// Entries of dictionaries that one walk looks at, deleted ones included. The
+/// walk is one step, and a dictionary that had many keys keeps their places.
+const ENTRIES: usize = 1024;
 
 /// One step through a value. A container is its `List` or `Dict`, what it
 /// holds, then `End`.
@@ -52,6 +56,7 @@ impl Py<'_, '_, '_> {
         let mut open = [CLOSED; DEPTH];
         let mut depth = 0;
         let mut next = Some(value);
+        let mut entries = ENTRIES;
         loop {
             if let Some(value) = next.take() {
                 let container = self.leaf_or_container(value, longest, each)?;
@@ -72,9 +77,23 @@ impl Py<'_, '_, '_> {
             };
             let heap = &*self.cx.heap;
             let item = match level.dict {
-                true => dict::next_entry(heap, level.container, level.position)?
-                    .map(|(position, key, value)| (position, Some(key), value)),
-                false => match seq::items(heap, level.container)? {
+                true => {
+                    let position = level.position;
+                    let (found, words) =
+                        dict::next_entry_within(heap, level.container, position, entries)?;
+                    self.cx.charge(words);
+                    match found {
+                        Stretch::Entry(next, key, value) => {
+                            entries = entries.saturating_sub(next.saturating_sub(position));
+                            Some((next, Some(key), value))
+                        }
+                        Stretch::More(_) => {
+                            return Err(self.raise(Error::Refused(Refused::Value)));
+                        }
+                        Stretch::End => None,
+                    }
+                }
+                false => match seq::items(self.cx.heap, level.container)? {
                     Some((block, len)) if level.position < len => {
                         let item = heap.values(block)?.get(level.position);
                         Some((level.position + 1, None, item.ok_or(Fault::Corrupt)?))

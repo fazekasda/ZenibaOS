@@ -57,7 +57,8 @@ pub mod zeniba {
     ///
     /// `watch` is a list or tuple of up to 8 services and subscriptions:
     /// `(READY, object)` while it has something to receive, and once when it
-    /// is closed.
+    /// is closed. They are those of this call: to change the list later does
+    /// nothing.
     #[py_fn(keywords)]
     pub fn events(
         mut py: Py,
@@ -84,13 +85,14 @@ pub mod zeniba {
         }
         let handle = py.new_handle::<Events>()?;
         if watch != Value::NONE {
-            py.attach(&handle, watch)?;
+            let watched = py.tuple_of::<WATCHED>(watch)?;
+            py.attach(&handle, watched)?;
         }
         py.commit_open(handle, (), |_: &mut ProcessState, ()| Ok(new_events(every)))
     }
 
     #[py_method(Events, name = "__next__", finish = next_done,
-                returns = "tuple[int, int | None]")]
+                returns = "tuple[int, int | ipc.Service | ipc.Subscription | None]")]
     pub fn next(mut py: Py, this: Handle<Events>) -> Result<Waits<(Handle<Events>,)>, Fault> {
         let mut watched = [Watched::Nothing; WATCHED];
         if let Some(list) = py.attached(&this)? {

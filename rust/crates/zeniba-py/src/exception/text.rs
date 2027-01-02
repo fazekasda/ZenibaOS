@@ -266,15 +266,23 @@ fn follow(
     Ok(Shown::Further(*at))
 }
 
-/// The name of the error number, for an `OSError` itself with one or two
-/// arguments.
+/// The name of the error number, for an `OSError` itself or one of `ipc` with
+/// one or two arguments.
 fn errno(
     cx: &Context<'_, '_>,
     exception: Value,
     args: Value,
     count: usize,
 ) -> Result<Option<&'static [u8]>, Fault> {
-    if super::base_class_of(cx.heap, exception)? != object::OS_ERROR || !(1..=2).contains(&count) {
+    let numbered = [
+        object::OS_ERROR,
+        object::IPC_TIMEOUT,
+        object::IPC_PEER_GONE,
+        object::IPC_BUSY,
+        object::IPC_MISSING,
+    ];
+    let class = super::base_class_of(cx.heap, exception)?;
+    if !numbered.contains(&class) || !(1..=2).contains(&count) {
         return Ok(None);
     }
     errno_name(cx, args)

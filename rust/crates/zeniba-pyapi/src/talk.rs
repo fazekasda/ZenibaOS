@@ -16,7 +16,7 @@ pub mod ipc {
     use zeniba_py::{Error, Fault, Refused, object};
 
     use super::Value;
-    use crate::peers::{Ask, BAD_VALUE, Name, OK};
+    use crate::peers::{Ask, BAD_VALUE, NAME_MAX, Name, OK};
     use crate::process::ProcessState;
 
     /// Nothing came in time.
@@ -152,7 +152,9 @@ pub mod ipc {
     type Taking = (Handle<Service>, NewHandle<Call>);
 
     /// The next request and what answers it. Without `timeout_ms` it waits
-    /// for one, and with 0 it takes only what is there: `ipc.Timeout`.
+    /// for one, and with 0 it takes only what is there. `ipc.Timeout` when the
+    /// wait ends and nothing is there: what is there is given, also when a
+    /// callback held the program up past the time.
     #[py_method(Service, name = "recv", keywords, finish = requested,
                 returns = "tuple[object, Call]")]
     pub fn recv(
@@ -211,7 +213,8 @@ pub mod ipc {
 
     /// The newest value of the topic that this subscription has not had.
     /// `ipc.PeerGone` once when its publisher goes, after which it waits for
-    /// the next. `timeout_ms` as with `Service.recv`.
+    /// the next. `timeout_ms` as with `Service.recv`. A `MemoryError` can take
+    /// the place of a `PeerGone`, which is then not told again.
     #[py_method(Subscription, name = "recv", keywords, finish = newer)]
     pub fn news(
         py: Py,
@@ -236,11 +239,11 @@ pub mod ipc {
     }
 
     fn name_of(py: &mut Py, name: Str) -> Result<Name, Fault> {
-        let text = py.str(name)?;
-        if !valid_name(text) {
-            return Err(py.raise(Error::Refused(Refused::Name)));
+        let text = py.short_str(name, NAME_MAX)?;
+        match text.filter(|text| valid_name(text)).map(Name::new) {
+            Some(name) => Ok(name),
+            None => Err(py.raise(Error::Refused(Refused::Name))),
         }
-        Ok(Name::new(text))
     }
 
     /// Encodes `value` for the call that is noted next.

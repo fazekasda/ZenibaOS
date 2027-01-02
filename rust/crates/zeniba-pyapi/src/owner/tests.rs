@@ -1068,3 +1068,82 @@ fn a_refused_argument_of_ipc_says_why() {
          value too long or too deep\nbad name\n"
     );
 }
+
+/// `events` keeps what its `watch` list holds when it is made.
+#[test]
+fn a_later_change_of_the_watch_list_does_nothing() {
+    let watcher = "import ipc, time, zeniba\na = ipc.subscribe('a')\nb = ipc.subscribe('b')\n\
+                   watch = [a]\nevents = zeniba.events(watch=watch)\nwatch[0] = b\n\
+                   watch.append(b)\nipc.publish('ready', 1)\nkind, what = next(events)\n\
+                   print(kind == zeniba.READY, what is a, what.recv(timeout_ms=0))\n";
+    let publisher = "import ipc\nready = ipc.subscribe('ready')\nready.recv()\n\
+                     ipc.publish('a', 'for a')\nready.recv()\n";
+    let mut system = System::new(&[watcher, publisher]);
+    let watcher = system.start(Place::Foreground, 0);
+    system.start(Place::Background, 1);
+    system.turns(5000);
+    assert_eq!(system.output(watcher), "True True for a\n");
+}
+
+/// What is there when a wait ends is given, however late that is.
+#[test]
+fn a_value_that_is_there_after_the_time_is_given() {
+    let subscriber = "import ipc\ns = ipc.subscribe('level')\nprint('waits')\n\
+                      print(s.recv(timeout_ms=20))\n";
+    let publisher = "import ipc, time\nipc.subscribe('go').recv()\nipc.publish('level', 7)\n\
+                     time.sleep_ms(100000)\n";
+    let mut system = System::new(&[subscriber, publisher]);
+    let id = system.start(Place::Foreground, 0);
+    system.start(Place::Background, 1);
+    for _ in 0..2000 {
+        system.turn();
+        if system.output(id) == "waits\n" {
+            break;
+        }
+    }
+    // The subscriber gets no turn for far longer than its time, in which the
+    // value comes.
+    let now = system.now();
+    let woken = system.ipc.lock().topics.publish(id, "go", &[0]).unwrap();
+    let all = system.woken.lock().unwrap().union(woken);
+    *system.woken.lock().unwrap() = all;
+    for _ in 0..2000 {
+        system.step(false);
+        system.supervise();
+    }
+    assert!(system.now().0 > now.0 + 100);
+    system.turns(100);
+    assert_eq!(system.output(id), "waits\n7\n");
+}
+
+/// A dictionary that had many keys is refused, not walked in one long step.
+#[test]
+fn a_dictionary_with_many_deleted_keys_is_refused() {
+    let source = "import ipc\n\
+                  def with_deleted(n):\n    d = {}\n    for i in range(n):\n        d[i] = i\n    \
+                  d['kept'] = 1\n    for i in range(n):\n        del d[i]\n    return d\n\
+                  ipc.publish('t', with_deleted(600))\nprint('published')\n\
+                  try:\n    ipc.publish('t', [with_deleted(600), with_deleted(600)])\nexcept ValueError as error:\n    \
+                  print(error)\n";
+    let mut system = System::new(&[source]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(20_000);
+    assert_eq!(system.output(id), "published\nvalue too long or too deep\n");
+}
+
+/// Reading the number of an exception of `ipc` does not change its text.
+#[test]
+fn an_exception_of_ipc_keeps_its_text() {
+    let source = "import ipc\ntry:\n    ipc.request('none', 1)\nexcept ipc.Missing as error:\n    \
+                  print(str(error))\n    print(error.errno, error.args)\n    print(str(error))\n\
+                  print(str(ipc.Timeout(110)), str(ipc.PeerGone(104)), str(ipc.Busy(16)))\n\
+                  print(OSError(105))\n";
+    let mut system = System::new(&[source]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(2000);
+    assert_eq!(
+        system.output(id),
+        "[Errno 2] ENOENT\n2 (2,)\n[Errno 2] ENOENT\n\
+         [Errno 110] ETIMEDOUT [Errno 104] ECONNRESET [Errno 16] EBUSY\n[Errno 105] ENOBUFS\n"
+    );
+}

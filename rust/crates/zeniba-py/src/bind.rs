@@ -780,6 +780,33 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         Self { cx }
     }
 
+    /// The text of an argument that is `longest` bytes at most, `None` for a
+    /// longer one, of which nothing is read.
+    pub fn short_str(&self, text: Str, longest: usize) -> Result<Option<&str>, Fault> {
+        let bytes = string::buffer(self.cx.heap, text.0)?.ok_or(Fault::Corrupt)?;
+        if bytes.len() > longest {
+            return Ok(None);
+        }
+        text.get(self.cx.heap).map(Some)
+    }
+
+    /// A tuple of the items that `value` has now, of which there are `N` at
+    /// most. `TypeError` unless it is a `list` or `tuple`.
+    pub fn tuple_of<const N: usize>(&mut self, value: Value) -> Result<Value, Fault> {
+        let mut items = [Value::NONE; N];
+        let length = self.sequence(value)?.min(N);
+        let items = items.get_mut(..length).ok_or(Fault::Corrupt)?;
+        for (at, item) in items.iter_mut().enumerate() {
+            *item = self.item(value, at)?;
+        }
+        if items.is_empty() {
+            return Ok(Value::EMPTY_TUPLE);
+        }
+        let tuple = self.cx.heap.alloc_filling(Kind::Tuple, items.len())?;
+        self.cx.heap.fill(tuple, items)?;
+        Ok(tuple)
+    }
+
     /// The text of an argument. While it is borrowed, nothing can be made.
     pub fn str(&self, text: Str) -> Result<&str, Fault> {
         text.get(self.cx.heap)
