@@ -204,6 +204,9 @@ async fn main(spawner: Spawner) {
     // channel is empty and has room for both.
     let ui = display::compositor(saved);
     let apps = !start.safe && !system::TEST_APPS.is_empty();
+    // The app in front is the likely cause of a fault, so after a restart by one,
+    // the watchdog's too, it does not start by itself.
+    let front = crash.is_none();
     // With programs to run, the supervisor has the frame from the start.
     let mut held = None;
     let said = match crash {
@@ -230,7 +233,7 @@ async fn main(spawner: Spawner) {
     if !said {
         log!("display: the first commands did not fit");
     }
-    if let Ok(task) = system::supervisor(processes.map(|(ipc, _)| ipc), held, apps) {
+    if let Ok(task) = system::supervisor(processes.map(|(ipc, _)| ipc), held, apps, front) {
         spawner.spawn(task);
     }
     if let Some((ipc, memory)) = processes
@@ -268,19 +271,20 @@ async fn shell_alive() {
     loop {
         watchdog::beat(Party::Shell);
         beats = beats.wrapping_add(1);
-        if beats.is_multiple_of((1000 / BEAT_MS) as u32) {
-            let [core0, core1] = stack::depths();
-            if said != Some([core0, core1]) {
-                said = Some([core0, core1]);
-                // `rust/boot-check` reads this line.
-                log!(
-                    "stack: core 0 {} of {}, core 1 {} of {}",
-                    core0.deepest,
-                    core0.size,
-                    core1.deepest,
-                    core1.size
-                );
-            }
+        if beats.is_multiple_of((1000 / BEAT_MS) as u32)
+            && let Some(depths) = stack::depths()
+            && said != Some(depths)
+        {
+            said = Some(depths);
+            let [core0, core1] = depths;
+            // `rust/boot-check` reads this line.
+            log!(
+                "stack: core 0 {} of {}, core 1 {} of {}",
+                core0.deepest,
+                core0.size,
+                core1.deepest,
+                core1.size
+            );
         }
         Timer::after_millis(BEAT_MS).await;
     }
@@ -407,6 +411,7 @@ async fn core1_alive() {
     loop {
         watchdog::beat(Party::Core1);
         system::thread_ran();
+        stack::note_core1();
         Timer::after_millis(BEAT_MS).await;
     }
 }

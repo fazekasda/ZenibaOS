@@ -1,7 +1,11 @@
 //! How deep the two stacks have been. Each is filled with a mark before it is
 //! used, and the first word from its bottom that has changed is the deepest.
+//! A core reads its own stack alone, as the other writes to its stack at any
+//! time.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
+
+use embassy_rp::pac;
 
 const MARK: u32 = 0x5a7a_c4ed;
 /// Left alone below the stack pointer, for the painter's own frame.
@@ -10,6 +14,8 @@ const ROOM: usize = 64;
 /// The bottom and the size in bytes of core 1's stack.
 static CORE1_BOTTOM: AtomicUsize = AtomicUsize::new(0);
 static CORE1_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// What core 1 last found.
+static CORE1_DEEPEST: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "C" {
     static _stack_end: u32;
@@ -53,22 +59,41 @@ pub struct Depth {
     pub size: usize,
 }
 
-/// What the two stacks have held at their deepest.
-pub fn depths() -> [Depth; 2] {
-    let core1 = (
-        CORE1_BOTTOM.load(Ordering::Relaxed),
-        CORE1_BYTES.load(Ordering::Relaxed),
-    );
-    [core0(), core1].map(|(bottom, size)| {
-        let untouched = (bottom..bottom + size)
-            .step_by(4)
-            // SAFETY: an aligned word of a stack, which is SRAM that may be
-            // read at any time. The value can be old by the time it is used.
-            .take_while(|&at| unsafe { (at as *const u32).read_volatile() } == MARK)
-            .count();
-        Depth {
-            deepest: size - untouched * 4,
-            size,
-        }
+/// The most bytes that the stack from `bottom` has held. Only for the stack of
+/// the calling core.
+fn deepest(bottom: usize, size: usize) -> usize {
+    let untouched = (bottom..bottom + size)
+        .step_by(4)
+        // SAFETY: an aligned word of the calling core's stack. A handler that
+        // writes it meanwhile is on this core and has left it again.
+        .take_while(|&at| unsafe { (at as *const u32).read_volatile() } == MARK)
+        .count();
+    size - untouched * 4
+}
+
+/// Notes how deep core 1's stack has been, for [`depths`]. Call on core 1.
+pub fn note_core1() {
+    if pac::SIO.cpuid().read() == 1 {
+        let bottom = CORE1_BOTTOM.load(Ordering::Relaxed);
+        let size = CORE1_BYTES.load(Ordering::Relaxed);
+        CORE1_DEEPEST.store(deepest(bottom, size), Ordering::Relaxed);
+    }
+}
+
+/// What the two stacks have held at their deepest, core 1's as of its last
+/// [`note_core1`]. `None` on core 1.
+pub fn depths() -> Option<[Depth; 2]> {
+    (pac::SIO.cpuid().read() == 0).then(|| {
+        let (bottom, size) = core0();
+        [
+            Depth {
+                deepest: deepest(bottom, size),
+                size,
+            },
+            Depth {
+                deepest: CORE1_DEEPEST.load(Ordering::Relaxed),
+                size: CORE1_BYTES.load(Ordering::Relaxed),
+            },
+        ]
     })
 }

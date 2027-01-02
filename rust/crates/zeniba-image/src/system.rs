@@ -8,7 +8,9 @@
 //! | [`back`], the background processes | 1 | Interrupt |
 //! | [`job`] | 1 | Thread |
 //!
-//! The boot check starts these tasks with no program. No badge has run this.
+//! The boot check starts these tasks with no program. With programs set by hand
+//! they have run in the emulator (`zeniba-board/DESIGN.md`). No badge has run
+//! this.
 
 use core::cell::RefCell;
 use core::mem::MaybeUninit;
@@ -438,11 +440,17 @@ struct System {
 }
 
 impl System {
-    fn apps(&mut self) {
+    /// Starts the programs of [`TEST_APPS`], without `front` only those of the
+    /// background.
+    fn apps(&mut self, front: bool) {
         let Some(lock) = self.ipc else {
             return;
         };
         for (number, (place, _)) in TEST_APPS.iter().enumerate() {
+            if !front && *place == Place::Foreground {
+                log!("system: app {} not started after a fault", number);
+                continue;
+            }
             let kb = match place {
                 Place::Foreground => 2048,
                 Place::Background => 1024,
@@ -603,10 +611,16 @@ impl System {
 }
 
 /// The owner of the supervisor. With `apps` it starts the programs of
-/// [`TEST_APPS`], which a safe start leaves out. It takes
+/// [`TEST_APPS`], which a safe start leaves out, and after a fault not the one
+/// in front. It takes
 /// the reports of the owners and talks to the display.
 #[embassy_executor::task]
-pub async fn supervisor(ipc: Option<&'static Lock>, frame: Option<Frame<'static>>, apps: bool) {
+pub async fn supervisor(
+    ipc: Option<&'static Lock>,
+    frame: Option<Frame<'static>>,
+    apps: bool,
+    front: bool,
+) {
     let mut system = System {
         supervisor: Supervisor::new(APPS_KB),
         arenas: Arenas::new(APPS_KB),
@@ -621,7 +635,7 @@ pub async fn supervisor(ipc: Option<&'static Lock>, frame: Option<Frame<'static>
     };
     let mut notice = Some(Instant::now() + NOTICE_AFTER);
     if apps {
-        system.apps();
+        system.apps(front);
     }
     loop {
         if let Some(channel) = ORDERS.get(FRONT) {

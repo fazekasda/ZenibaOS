@@ -190,6 +190,10 @@ Each core has its thread executor and, above it, an interrupt executor at priori
 
 Either core can wake any task of the other, also by chance: setting a timer wakes what else is due in the one queue. So both cores take their FIFO interrupt (`src/core1.rs`). The watchdog has a party for the thread executor and for the interrupt executor of each core.
 
-`rust/boot-check` boots this with no program: the display on the interrupt executor, the tasks at rest and the four parties of the watchdog. What runs a process is only compiled. No badge has run this.
+After a restart by a fault, the watchdog's included, the app in front is not started by itself, as it is the likely cause. A background program is, until the safe start.
+
+The image fills both stacks with a mark at the start, and each core reads how deep its own has been. A mark is a lower bound, as a large frame whose lowest part stays unwritten can be missed. The 4 KB that `rust/boot-check` wants free cover that.
+
+`rust/boot-check` boots this with no program: the display on the interrupt executor, the tasks at rest and the four parties of the watchdog. It also boots the image with short timers on core 1 (feature `timers`), with which core 1 wakes tasks of core 0 all the time. In the emulator, with programs set by hand, these have run: loading, slices, a program that fails and its restart from the error page, a failing background program, a program that does not answer (page, pause, Stop), HOME on a running app and a job beside busy programs. The Wait answer, a full outbox, `on_exit` and a process that draws have not. No badge has run this.
 
 Two gaps are left until `zeniba-ui` says more with its answers. `Event::Answered` names the rank of a page and not the page, so the supervisor task takes it for the newest page of that rank, and an answer to an old page can act on a new one. `Input::Home` names no process, so a HOME that waits in its queue can end an app that took the foreground after the press.

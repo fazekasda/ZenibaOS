@@ -28,6 +28,8 @@
 //!   take it. [`park`] waits for `PARKED`. Embassy's `pause_core1` does wait for
 //!   one: it and Embassy's flash and OTP drivers must not be used after
 //!   [`start`]. Its PSRAM driver calls it before that, where it does nothing.
+//! - Embassy's handler clears no flag of a read of an empty or a write to a full
+//!   FIFO, which would raise the interrupt without end. Nothing here sets one.
 //!
 //! The FIFO handlers have the highest priority, the reset value. An interrupt
 //! executor must be lower, or parking waits for it.
