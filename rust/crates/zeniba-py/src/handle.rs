@@ -336,6 +336,11 @@ pub(crate) fn is(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
     Ok(value.is_reference() && heap.kind(value)? == Kind::Handle)
 }
 
+/// The number of a handle, 0 once it is closed. `None` for any other value.
+pub(crate) fn number(heap: &Heap<'_>, value: Value) -> Result<Option<u64>, Fault> {
+    Ok(parts(heap, value)?.map(|block| block.number))
+}
+
 /// The kind and number of a dead handle that the host has not closed yet.
 pub(crate) fn dead(payload: &[u32]) -> Option<(u16, NonZeroU64)> {
     let number = NonZeroU64::new(number_of(payload)?)?;

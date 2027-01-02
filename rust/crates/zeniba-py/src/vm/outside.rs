@@ -2,6 +2,7 @@
 //! call that interrupts what runs (`DESIGN.md`).
 
 use super::{Collection, Frame, State, Vm};
+use crate::handle;
 use crate::object::{self, Object, static_object};
 use crate::text::{self, SLOTS};
 use crate::vm::stepped::{INTERRUPT, LAST_CALL};
@@ -73,6 +74,21 @@ impl Vm<'_> {
     pub fn waits_on_top(&self, operation: u32) -> bool {
         self.waiting_frame(operation)
             .is_some_and(|n| n + 1 == self.depth)
+    }
+
+    /// The number of the handle that the frame waiting for `operation` keeps
+    /// first: that of the object of a `__next__`, as it is now, and 0 once it
+    /// has been closed. `None` when nothing waits for the operation or the
+    /// frame keeps no handle first. A handle that a frame keeps is not
+    /// collected.
+    pub fn waiting_handle(&self, operation: u32) -> Option<u64> {
+        let frame = self.frames.get(self.waiting_frame(operation)?)?;
+        // The function, then what it keeps.
+        let value = self
+            .stack
+            .get(..frame.base as usize + usize::from(frame.sp))?;
+        let value = value.get(frame.base as usize + 1)?;
+        handle::number(&self.heap, *value).ok().flatten()
     }
 
     /// The frame that a result for `operation` goes to.

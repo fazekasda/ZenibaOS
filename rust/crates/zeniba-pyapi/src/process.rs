@@ -57,14 +57,13 @@ impl<const N: usize> Short<N> {
 /// A wait of a module, which the runner ends.
 #[derive(Clone, Copy)]
 pub(crate) enum Wait {
-    /// The next event of the object with this number, which has been closed
-    /// since or not.
+    /// The next event of the object that the waiting frame keeps. Its number,
+    /// and whether it has been closed, are read from it each time.
     Next {
         operation: u32,
-        number: NonZeroU64,
-        closed: bool,
-        /// Wakes the process for the next tick.
-        timer: Option<TimerId>,
+        /// Wakes the process for the next tick, and the time in [`Ticks::due`]
+        /// that it was set for.
+        timer: Option<(TimerId, u32)>,
     },
     Notify {
         operation: u32,
@@ -84,20 +83,19 @@ impl Wait {
 /// What the number of an object of `zeniba.events` holds, so that each keeps
 /// its own time and there is no limit to how many there are. Only the second
 /// part of `__next__` changes it, so a tick that the program has not taken
-/// stays due.
+/// stays due, and a close makes it 0.
 ///
 /// | Bits | Contents |
 /// | --- | --- |
 /// | 0 to 31 | When the next tick is due, the low bits of the time in ms |
 /// | 32 to 54 | `every` in ms, 0 for no ticks |
 /// | 55 | The first tick has not come |
-/// | 56 to 63 | Which object, 1 to 255 |
+/// | 63 | Set, so that the number is not that of a closed handle |
 #[derive(Clone, Copy)]
 pub(crate) struct Ticks {
     pub due: u32,
     pub every: u32,
     pub fresh: bool,
-    pub id: u8,
 }
 
 impl Ticks {
@@ -107,17 +105,14 @@ impl Ticks {
             due: bits as u32,
             every: (bits >> 32) as u32 & EVERY_MAX,
             fresh: bits >> 55 & 1 != 0,
-            id: (bits >> 56) as u8,
         }
     }
 
     pub(crate) fn number(self) -> NonZeroU64 {
-        let bits = u64::from(self.id) << 56
-            | u64::from(self.fresh) << 55
+        let bits = u64::from(self.fresh) << 55
             | u64::from(self.every & EVERY_MAX) << 32
             | u64::from(self.due);
-        // `id` is never 0.
-        NonZeroU64::new(bits).unwrap_or(NonZeroU64::MIN)
+        NonZeroU64::MIN.saturating_add((1 << 63 | bits) - 1)
     }
 
     /// Milliseconds until the next tick, 0 when it is due. `None` without
@@ -132,17 +127,20 @@ impl Ticks {
         }
     }
 
-    /// What the number becomes when the tick is taken at `now`. Ticks that
-    /// nobody took do not pile up.
+    /// What the number becomes when the tick is taken at `now`. The first
+    /// tick sets the rhythm. Ticks that nobody took are skipped, so the next
+    /// one is the next in the rhythm after `now`.
     fn after(self, now: u32) -> Self {
-        let next = self.due.wrapping_add(self.every);
-        let keeps = !self.fresh && now.wrapping_sub(self.due) < self.every;
+        let due = if self.fresh {
+            now.wrapping_add(self.every)
+        } else {
+            // Due at `now` or before, by less than half the range.
+            let late = now.wrapping_sub(self.due);
+            let passed = late.checked_div(self.every).unwrap_or(0) + 1;
+            self.due.wrapping_add(passed.wrapping_mul(self.every))
+        };
         Self {
-            due: if keeps {
-                next
-            } else {
-                now.wrapping_add(self.every)
-            },
+            due,
             fresh: false,
             ..self
         }
@@ -169,8 +167,6 @@ pub struct ProcessState {
     /// way.
     next_number: Option<NonZeroU64>,
     operations: u32,
-    /// The objects that have been made.
-    objects: u32,
 }
 
 impl ProcessState {
@@ -185,7 +181,6 @@ impl ProcessState {
             ticked: true,
             next_number: None,
             operations: 0,
-            objects: 0,
         }
     }
 
@@ -196,19 +191,6 @@ impl ProcessState {
         self.operations
     }
 
-    /// The number of a new object of `zeniba.events` with a tick every
-    /// `every` ms, 0 for none.
-    pub(crate) fn new_events(&mut self, every: u32) -> NonZeroU64 {
-        self.objects = self.objects.wrapping_add(1);
-        let ticks = Ticks {
-            due: 0,
-            every,
-            fresh: every > 0,
-            id: (self.objects % 255) as u8 + 1,
-        };
-        ticks.number()
-    }
-
     /// Notes a wait. There is room for the program's and for one of a call,
     /// and the runner takes out those that have ended.
     pub(crate) fn wait(&mut self, wait: Wait) {
@@ -217,48 +199,25 @@ impl ProcessState {
         }
     }
 
-    pub(crate) fn close_events(&mut self, number: NonZeroU64) {
-        let id = Ticks::of(number).id;
-        for wait in self.waits.iter_mut().flatten() {
-            if let Wait::Next {
-                number: of, closed, ..
-            } = wait
-            {
-                *closed |= Ticks::of(*of).id == id;
-            }
-        }
-    }
-
     /// The number that the object gets when the event of this kind is taken.
     pub(crate) fn next_number(&self, kind: u16) -> Option<NonZeroU64> {
         self.next_number.filter(|_| kind == TICK)
     }
 
-    /// The program has the event of this kind. With a tick, the number that
-    /// its object has from now on, which a wait of the same object takes too.
-    pub(crate) fn taken(&mut self, kind: u16) -> Option<NonZeroU64> {
+    /// The program has the event of this kind.
+    pub(crate) fn taken(&mut self, kind: u16) {
         self.ticked = kind == TICK;
-        if kind != TICK {
-            self.pending = None;
-            return None;
+        match kind {
+            TICK => self.next_number = None,
+            _ => self.pending = None,
         }
-        let next = self.next_number.take()?;
-        let id = Ticks::of(next).id;
-        for wait in self.waits.iter_mut().flatten() {
-            if let Wait::Next { number, .. } = wait
-                && Ticks::of(*number).id == id
-            {
-                *number = next;
-            }
-        }
-        Some(next)
     }
 
     /// Cancels the waits, for a process that only runs `on_exit` from now on.
     pub(crate) fn drop_waits(&mut self, ipc: &mut Ipc<'_>) {
         for entry in &mut self.waits {
             if let Some(Wait::Next { timer, .. }) = entry.take() {
-                cancel(ipc, timer);
+                cancel(ipc, timer.map(|(timer, _)| timer));
             }
         }
     }
@@ -273,7 +232,7 @@ impl ProcessState {
         process: ProcessId,
         now: Time,
         number: NonZeroU64,
-        timer: &mut Option<TimerId>,
+        timer: &mut Option<(TimerId, u32)>,
     ) -> Option<(u16, u32)> {
         while self.pending.is_none() {
             let Ok(Some(event)) = ipc.events.take(process) else {
@@ -287,6 +246,10 @@ impl ProcessState {
         let ticks = Ticks::of(number);
         let clock = now.0 as u32;
         let left = ticks.left(clock);
+        // A read of the same object by another wait has moved the tick.
+        if timer.is_some_and(|(_, due)| left.is_none() || due != ticks.due) {
+            cancel(ipc, timer.take().map(|(timer, _)| timer));
+        }
         if left == Some(0) && (self.pending.is_none() || !self.ticked) {
             self.next_number = Some(ticks.after(clock).number());
             return Some((TICK, 0));
@@ -295,10 +258,22 @@ impl ProcessState {
             && timer.is_none()
             && let Some(left) = left
         {
-            *timer = ipc.timers.once(process, now, u64::from(left)).ok();
+            let set = ipc.timers.once(process, now, u64::from(left));
+            *timer = set.ok().map(|timer| (timer, ticks.due));
         }
         self.pending
     }
+}
+
+/// The number of a new object of `zeniba.events` with a tick every `every`
+/// ms, 0 for none.
+pub(crate) fn new_events(every: u32) -> NonZeroU64 {
+    let ticks = Ticks {
+        due: 0,
+        every,
+        fresh: every > 0,
+    };
+    ticks.number()
 }
 
 pub(crate) fn cancel(ipc: &mut Ipc<'_>, timer: Option<TimerId>) {

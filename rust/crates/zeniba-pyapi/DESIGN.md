@@ -144,9 +144,33 @@ What the next tasks use:
 
 `badge` is the module and `process` is what it shares with the runner, which `module_state` gives to the wrappers beside the host of the platform. A function only notes what it waits for. `Runner` serves the notes before and after a run: it shows a notice with `Platform::notify`, outside the lock of `Ipc`, and then takes the lock once for the timers and events.
 
-- **Events.** `events(every)` makes an object whose number holds the interval and when the next tick is due, so each keeps its own time and there is no limit to how many there are. A wait without an event sets a timer for the tick, which goes with the wait, so a loop left with `break` wakes nobody. `every` is at most 8,388,607 ms, and an object that nobody asks for 24 days may wait up to that long again. A button and a due tick take turns.
+- **Events.** `events(every)` makes an object whose number holds the interval and when the next tick is due, so each keeps its own time and there is no limit to how many there are. The first tick comes at once and sets the rhythm. Ticks that nobody took are skipped, and the next one is the next in the rhythm. A loop left with `break` wakes nobody. `every` is at most 8,388,607 ms, and an object that nobody asks for 24 days may wait up to that long again. A button and a due tick take turns.
 - **Nothing is lost.** An event stays in `ProcessState` until the second part of `__next__` has made its value. A wait that ends otherwise, by an exception or a close, leaves it for the next one. A close ends the wait, whose second part then raises `OSError`.
 - **One at a time.** With two waits, of the program and of a call above it, only the one on top gets an event, and the VM takes it before anything else runs.
+
+**Where the state of a wait is.** The runner keeps no copy of anything about the object, so there is nothing to bring up to date when another wait reads it.
+
+| State | Holds |
+| --- | --- |
+| The object's number, in its handle | `every` and when the next tick is due. 0 once it is closed |
+| An entry of `waits` | The operation, and the timer |
+| That timer | A wake-up, with the due time it was set for |
+
+The runner reads the number from the handle that the waiting frame keeps (`Vm::waiting_handle`), so one object is never taken for another.
+
+| What happens | Number | Entry | Timer |
+| --- | --- | --- | --- |
+| `__next__` starts | | Added | None yet |
+| The runner looks at the wait on top and finds nothing | | | One set for another due time is cancelled. One is set if there is none |
+| It finds an event and delivers it | | Removed | Cancelled |
+| The second part takes the event | A tick: the next due time. A button: unchanged | | |
+| `close` | 0 | Removed at the next look, and the second part raises | Cancelled |
+| Collection | A handle that a frame keeps is not collected | | |
+| The wait ends early, by an exception | | Removed at the next look. The event stays | Cancelled |
+| The process is not sliced for a while | The ticks in between are skipped when one is taken | | Fires late |
+| Two waits on one object | Both read the one number | One each | One each. The wait below finds its timer stale when it is on top again |
+| `Runner::exit` | | All removed | Cancelled |
+
 - **`on_exit`** is a kept function. `Runner::exit` starts it and cancels the ticks first.
 
 ## Apps

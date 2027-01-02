@@ -16,7 +16,9 @@ pub mod zeniba {
     use zeniba_py::{Error, Fault, object};
 
     use super::Value;
-    use crate::process::{EVERY_MAX, NOTICE_TEXT, ProcessState, Short, TICK as TICK_KIND, Wait};
+    use crate::process::{
+        EVERY_MAX, NOTICE_TEXT, ProcessState, Short, TICK as TICK_KIND, Wait, new_events,
+    };
 
     /// A button went down.
     #[py_const]
@@ -45,7 +47,8 @@ pub mod zeniba {
 
     /// The events of the app, one loop for everything: `(PRESS, button)`,
     /// `(RELEASE, button)` and, every `every` ms, `(TICK, None)`, the first at
-    /// once. `ValueError` for an `every` of 0 or above 8,388,607.
+    /// once. `ValueError` for an `every` of 0 or above 8,388,607,
+    /// `OverflowError` below 0 or from 2**32 on.
     #[py_fn(keywords)]
     pub fn events(
         mut py: Py,
@@ -56,9 +59,7 @@ pub mod zeniba {
         }
         let every = every.unwrap_or(0);
         let handle = py.new_handle::<Events>()?;
-        py.commit_open(handle, (), |state: &mut ProcessState, ()| {
-            Ok(state.new_events(every))
-        })
+        py.commit_open(handle, (), |_: &mut ProcessState, ()| Ok(new_events(every)))
     }
 
     #[py_method(Events, name = "__next__", finish = next_done,
@@ -68,8 +69,6 @@ pub mod zeniba {
         let operation = state.new_operation();
         state.wait(Wait::Next {
             operation,
-            number: this.number(),
-            closed: false,
             timer: None,
         });
         Ok(Waits::new(operation, (this,)))
@@ -105,7 +104,7 @@ pub mod zeniba {
         if py.ask_as::<ProcessState>()?.foreground {
             return Err(py.raise(Error::NotPermitted));
         }
-        // One byte more than is kept, so that `Short` cuts at a character.
+        // More than is kept, so that `Short` cuts at a character.
         let mut heads = [[0; NOTICE_TEXT + 4]; 2];
         let [first, second] = &mut heads;
         let title = Short::<NOTICE_TEXT>::new(py.start_of(title, first)?);

@@ -146,7 +146,8 @@ impl<P: Platform> Host for ProcessHost<P> {
 
     fn close_handle(&mut self, kind: u16, number: NonZeroU64) {
         match kind {
-            <Events as PyClass>::KIND => self.state.close_events(number),
+            // The runner sees that its number has become 0.
+            <Events as PyClass>::KIND => {}
             _ => self.platform.close_handle(kind, number),
         }
     }
@@ -655,12 +656,15 @@ impl<'m, P: Platform> Runner<'m, P> {
         let mut timers = [None; WAITS];
         for ((old, new), timer) in waits.iter().zip(&waited).zip(&mut timers) {
             if let (Some(Wait::Next { timer: of, .. }), None) = (old, new) {
-                *timer = *of;
+                *timer = of.map(|(timer, _)| timer);
             }
         }
         // Only the frame on top goes on at once, and so takes its event before
         // another wait can be given the same one.
         let top = waited.map(|wait| wait.filter(|wait| self.vm.waits_on_top(wait.operation())));
+        // The number of the object of each wait, as it is now.
+        let numbers =
+            waited.map(|wait| NonZeroU64::new(self.vm.waiting_handle(wait?.operation())?));
         let id = self.id;
         let Some(host) = self.vm.host().as_any().downcast_mut::<ProcessHost<P>>() else {
             return false;
@@ -686,15 +690,11 @@ impl<'m, P: Platform> Runner<'m, P> {
                 let _ = ipc.timers.cancel(timer);
             }
             // A wait of a closed object ends, and its second part raises.
-            for (wait, over) in state.waits.iter_mut().zip(&mut over) {
-                if let Some(Wait::Next {
-                    operation,
-                    closed: true,
-                    timer,
-                    ..
-                }) = *wait
+            for ((wait, over), number) in state.waits.iter_mut().zip(&mut over).zip(numbers) {
+                if let Some(Wait::Next { operation, timer }) = *wait
+                    && number.is_none()
                 {
-                    cancel(ipc, timer);
+                    cancel(ipc, timer.map(|(timer, _)| timer));
                     *over = Value::int(0).map(|nothing| (operation, nothing));
                     *wait = None;
                 }
@@ -702,31 +702,28 @@ impl<'m, P: Platform> Runner<'m, P> {
             let Some(at) = top.iter().position(Option::is_some) else {
                 return;
             };
-            let Some(Some(Wait::Next {
-                operation,
-                number,
-                mut timer,
-                closed: false,
-            })) = state.waits.get(at).copied()
+            let number = numbers.get(at).copied().flatten();
+            let (
+                Some(Some(Wait::Next {
+                    operation,
+                    mut timer,
+                })),
+                Some(number),
+            ) = (state.waits.get(at).copied(), number)
             else {
                 return;
             };
             let event = state.next_event(ipc, id, now, number, &mut timer);
             let next = match event {
                 Some((kind, button)) => {
-                    cancel(ipc, timer);
+                    cancel(ipc, timer.map(|(timer, _)| timer));
                     let code = i32::from(kind) << 8 | i32::from(button as u8);
                     if let Some(over) = over.get_mut(at) {
                         *over = Value::int(code).map(|code| (operation, code));
                     }
                     None
                 }
-                None => Some(Wait::Next {
-                    operation,
-                    number,
-                    timer,
-                    closed: false,
-                }),
+                None => Some(Wait::Next { operation, timer }),
             };
             if let Some(wait) = state.waits.get_mut(at) {
                 *wait = next;
