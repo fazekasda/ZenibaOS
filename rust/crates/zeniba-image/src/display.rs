@@ -6,7 +6,7 @@ use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{Instant, Timer};
-use static_cell::ConstStaticCell;
+use static_cell::{ConstStaticCell, StaticCell};
 use zeniba_board::buttons::Buttons;
 use zeniba_board::log;
 use zeniba_board::panel::{Panel, WIDTH};
@@ -31,10 +31,13 @@ pub static INPUT: Channel<CriticalSectionRawMutex, Input, 8> = Channel::new();
 /// 40 rows in SRAM, for notices and pages.
 static STRIP_ROWS: ConstStaticCell<Strip> = ConstStaticCell::new([[0; WIDTH]; STRIP]);
 
+static UI: StaticCell<SystemUi<'static>> = StaticCell::new();
+
 /// The compositor, with `saved` rows if there is memory for them. It can be
-/// made once.
-pub fn compositor(saved: Option<&'static mut Strip>) -> SystemUi<'static> {
-    SystemUi::new(STRIP_ROWS.take(), saved)
+/// made once. It stays in its static and is lent: passed by value it was
+/// copied twice to the stack of the display's interrupt level.
+pub fn compositor(saved: Option<&'static mut Strip>) -> &'static mut SystemUi<'static> {
+    UI.init_with(|| SystemUi::new(STRIP_ROWS.take(), saved))
 }
 
 fn now() -> Micros {
@@ -52,13 +55,14 @@ fn offer(input: Input) {
 /// lasts at most 57 ms, the wait for the tearing signal included, and a flash
 /// change can stretch it by 400 ms. So a command waits no longer than that, and
 /// the loop beats far inside the limit of its party.
-pub async fn run(mut panel: Panel, mut buttons: Buttons, mut ui: SystemUi<'static>) -> ! {
+pub async fn run(mut panel: Panel, mut buttons: Buttons, ui: &'static mut SystemUi<'static>) -> ! {
+    watchdog::resume(Party::Screen);
     loop {
-        watchdog::beat(Party::Shell);
+        watchdog::beat(Party::Screen);
         // Commands first, so that what was said before the first send counts
         // for it.
         if let Ok(command) = COMMANDS.try_receive() {
-            if let Some(event) = carry_out(&mut ui, command, now()) {
+            if let Some(event) = carry_out(ui, command, now()) {
                 EVENTS.send(event).await;
             }
             continue;

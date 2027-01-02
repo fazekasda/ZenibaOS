@@ -118,16 +118,27 @@ pub struct Requests<'m> {
     accepted: u64,
     /// The bytes of record `i` of the client in slot `s` are at
     /// `s * OPEN_REQUESTS + i`.
-    values: &'m mut RequestValues,
+    values: &'m mut [[u8; MESSAGE]],
 }
 
 impl<'m> Requests<'m> {
     pub const fn new(values: &'m mut RequestValues) -> Self {
+        let mut this = Self::empty();
+        this.values = values;
+        this
+    }
+
+    /// Without memory for values, see [`crate::Ipc::empty`].
+    pub(crate) const fn empty() -> Self {
         Self {
             processes: PerProcess::new(),
             accepted: 0,
-            values,
+            values: &mut [],
         }
+    }
+
+    pub(crate) fn lend(&mut self, values: &'m mut RequestValues) {
+        self.values = values;
     }
 
     /// `Busy` while the slot still holds a process that was not closed.

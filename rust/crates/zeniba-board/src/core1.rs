@@ -7,27 +7,37 @@
 //! words in SRAM, so a request that core 0 gave up cannot be taken for a later
 //! one. The FIFO word only raises the interrupt.
 //!
-//! # Which way of waking the other core is safe
+//! # Waking the other core
 //!
-//! Core 0 has its FIFO interrupt masked for good: with it on, Embassy's handler
-//! would take words that core 0 waits for. Rules for the executors (RS80):
+//! A core that sets a timer also wakes whatever else is due in the one timer
+//! queue of `embassy-time`, so either core can wake any task, also by chance.
+//! Both cores therefore take their FIFO interrupt: core 0 with Embassy's
+//! handler, which `spawn_core1` turns on, and core 1 with the one here.
 //!
-//! | Waking | Safe | How |
-//! | --- | --- | --- |
-//! | A thread executor on either core | Yes | `SEV` |
-//! | An interrupt executor on the same core | Yes | NVIC |
-//! | Core 1's interrupt executor from core 0 | Yes | A `PEND` word in the FIFO, which the handler here takes, also while parked |
-//! | Core 0's interrupt executor from core 1 | **No** | Embassy sends a `PEND` word that nobody reads. After a few, core 1 waits for room for ever |
+//! | Waking | How |
+//! | --- | --- |
+//! | A thread executor on either core | `SEV` |
+//! | An interrupt executor on the same core | NVIC |
+//! | An interrupt executor on the other core | A `PEND` word in the FIFO, which the handler there takes, on core 1 also while parked |
 //!
-//! For the last one RS80 needs another path, such as a SIO doorbell. The
-//! handler on core 1 has the highest priority, the reset value. An interrupt
-//! executor there must be lower, or parking waits for it.
+//! - The FIFO of core 0 cannot fill up. Core 1 sends a word when the run queue
+//!   of an executor stops being empty, and only the executor empties it. The
+//!   executor runs below the FIFO interrupt, so while core 0 cannot take a
+//!   word, no second one follows it.
+//! - Nothing on core 0 may wait for a word in its FIFO, as the handler would
+//!   take it. [`park`] waits for `PARKED`. Embassy's `pause_core1` does wait for
+//!   one: it and Embassy's flash and OTP drivers must not be used after
+//!   [`start`]. Its PSRAM driver calls it before that, where it does nothing.
+//! - Embassy's handler clears no flag of a read of an empty or a write to a full
+//!   FIFO, which would raise the interrupt without end. Nothing here sets one.
+//!
+//! The FIFO handlers have the highest priority, the reset value. An interrupt
+//! executor must be lower, or parking waits for it.
 
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use cortex_m::interrupt::InterruptNumber;
-use cortex_m::peripheral::NVIC;
 use embassy_executor::Spawner;
 use embassy_rp::executor::Executor;
 use embassy_rp::interrupt::Interrupt;
@@ -38,7 +48,7 @@ use embassy_time::Instant;
 use static_cell::{ConstStaticCell, StaticCell};
 
 use crate::config::CORE1_STACK_BYTES;
-use crate::fault;
+use crate::{fault, stack};
 
 /// `memory.x` puts it above its guard.
 #[unsafe(link_section = ".core1_stack")]
@@ -70,14 +80,13 @@ pub fn start(core1: Peri<'static, CORE1>, init: impl FnOnce(Spawner) + Send + 's
     // refers to the stack. The section is not set up at start, so it is written
     // before it becomes a reference.
     let stack = unsafe { (*place).write(Stack::new()) };
+    stack::paint_core1(&mut stack.mem);
     spawn_core1(core1, stack, move || {
         fault::init();
         move_vectors(VECTORS.take());
         VECTORS_IN_USE.store(true, Ordering::Release);
         EXECUTOR.init(Executor::new()).run(init)
     });
-    // Embassy turns it on with its interrupt executor.
-    NVIC::mask(Interrupt::SIO_IRQ_FIFO);
     while !VECTORS_IN_USE.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }

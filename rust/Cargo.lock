@@ -1467,6 +1467,8 @@ dependencies = [
  "static_cell",
  "zeniba-board",
  "zeniba-core",
+ "zeniba-py",
+ "zeniba-pyapi",
  "zeniba-store",
  "zeniba-ui",
 ]

@@ -88,15 +88,26 @@ pub struct Topics<'m> {
     processes: PerProcess<Process>,
     /// The value of topic `i` of the process in slot `s` is at
     /// `s * TOPICS_PER_PUBLISHER + i`.
-    values: &'m mut TopicValues,
+    values: &'m mut [[u8; TOPIC_VALUE]],
 }
 
 impl<'m> Topics<'m> {
     pub const fn new(values: &'m mut TopicValues) -> Self {
+        let mut this = Self::empty();
+        this.values = values;
+        this
+    }
+
+    /// Without memory for values, see [`crate::Ipc::empty`].
+    pub(crate) const fn empty() -> Self {
         Self {
             processes: PerProcess::new(),
-            values,
+            values: &mut [],
         }
+    }
+
+    pub(crate) fn lend(&mut self, values: &'m mut TopicValues) {
+        self.values = values;
     }
 
     /// `Busy` while the slot still holds a process that was not closed.
