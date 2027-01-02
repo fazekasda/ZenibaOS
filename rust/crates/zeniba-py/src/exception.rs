@@ -32,7 +32,7 @@ use crate::object::{self, Calls, Object, Stepped, Type, static_object};
 use crate::ops::types::EMPTY_SLOTS;
 use crate::ops::{self, BinaryOp};
 use crate::vm::{Native, Step};
-use crate::{Context, Error, Fault, Reply, Value, names};
+use crate::{Context, Error, Fault, Reply, Value, int, names};
 
 // Values of an exception block.
 const CLASS: usize = 0;
@@ -65,7 +65,7 @@ pub(crate) const RAW_WORDS: usize = 4;
 const MAX_BASES: usize = 16;
 
 macro_rules! exception_types {
-    ($($name:ident: $base:expr,)*) => {
+    ($($name:ident: $base:expr,)* ; $($own:ident: $of:expr,)*) => {
         /// The built-in exception types, named like the values that stand for
         /// them.
         pub mod types {
@@ -75,6 +75,17 @@ macro_rules! exception_types {
                 name: names::$name,
                 object: object::$name,
                 base: $base,
+                attribute: Some(attribute),
+                set_attribute: Some(set_attribute),
+                print: Some(text::print),
+                ..EMPTY_SLOTS
+            };)*
+
+            // These are no built-in names: a module gives them.
+            $(pub static $own: Type = Type {
+                name: names::$own,
+                object: object::$own,
+                base: $of,
                 attribute: Some(attribute),
                 set_attribute: Some(set_attribute),
                 print: Some(text::print),
@@ -115,6 +126,11 @@ exception_types! {
     TYPE_ERROR: object::EXCEPTION,
     VALUE_ERROR: object::EXCEPTION,
     UNICODE_ERROR: object::VALUE_ERROR,
+    ;
+    IPC_TIMEOUT: object::OS_ERROR,
+    IPC_PEER_GONE: object::OS_ERROR,
+    IPC_BUSY: object::OS_ERROR,
+    IPC_MISSING: object::OS_ERROR,
 }
 
 /// Whether `class` is `of` or inherits from it. A class of Python (RS13) goes
@@ -315,6 +331,7 @@ pub(crate) fn args(cx: &mut Context<'_, '_>, exception: Value) -> Result<Value, 
         Some(Error::InvalidArgument) => Some(Value::int(22).ok_or(Fault::Corrupt)?),
         Some(Error::Busy) => Some(Value::int(16).ok_or(Fault::Corrupt)?),
         Some(Error::NotPermitted) => Some(Value::int(1).ok_or(Fault::Corrupt)?),
+        Some(Error::Ipc(n)) => Some(int::from_u32(cx.heap, n)?),
         Some(error) => text::message_str(cx, error)?,
         None => return Err(Fault::Corrupt),
     };

@@ -271,6 +271,13 @@ impl<'m> Requests<'m> {
         Ok(Some((id, length)))
     }
 
+    /// Whether [`Self::take`] has a request for the server.
+    pub fn waiting(&self, server: ProcessId, now: Time) -> bool {
+        self.requests().any(|(_, request)| {
+            request.server == server && request.state == State::Queued && request.deadline > now
+        })
+    }
+
     /// Stores the reply and wakes the client. It copies the bytes.
     ///
     /// `Stale` means that the reply is dropped for good: the request has ended,

@@ -38,6 +38,7 @@ mod number_builtins;
 pub mod object;
 pub mod opcode;
 pub mod ops;
+pub mod pack;
 mod random;
 mod range;
 mod seq;

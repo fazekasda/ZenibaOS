@@ -187,6 +187,8 @@ pub(crate) fn constant(ty: &Type) -> Option<(&'static str, &'static str)> {
         "bool" => ("bool", "bool"),
         "u8" | "u16" | "i16" | "i32" => ("int", "int"),
         "f32" => ("Float", "float"),
+        // An exception type that a module holds.
+        "Value" => ("Value", "type[OSError]"),
         _ => return None,
     })
 }

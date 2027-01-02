@@ -335,6 +335,9 @@ pub enum Error {
     Busy,
     /// `OSError: [Errno 1] EPERM`.
     NotPermitted,
+    /// An error of `ipc` with this number: one of its own types of exception
+    /// for those that have one, else `OSError`.
+    Ipc(u32),
     /// `ValueError: every must be 1 to 8388607`, of `zeniba.events`.
     EveryRange,
 }
@@ -466,6 +469,13 @@ impl Error {
             Self::TicksOverflow => object::OVERFLOW_ERROR,
             Self::MktimeLength => object::TYPE_ERROR,
             Self::InvalidArgument | Self::Busy | Self::NotPermitted => object::OS_ERROR,
+            Self::Ipc(number) => match number {
+                2 => object::IPC_MISSING,
+                16 => object::IPC_BUSY,
+                104 => object::IPC_PEER_GONE,
+                110 => object::IPC_TIMEOUT,
+                _ => object::OS_ERROR,
+            },
             Self::DictChanged | Self::NameTooLong => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
@@ -704,7 +714,7 @@ impl Error {
             Self::SeparatorTooLong => none(133),
             Self::Busy => none(135),
             Self::NotPermitted => none(136),
-            // 137 is of `ipc`.
+            Self::Ipc(n) => count(137, n, 0),
             Self::EveryRange => none(138),
         }
     }
@@ -882,6 +892,7 @@ impl Error {
             134 => Self::CannotMake(first),
             135 => Self::Busy,
             136 => Self::NotPermitted,
+            137 => Self::Ipc(a),
             138 => Self::EveryRange,
             _ => return None,
         })

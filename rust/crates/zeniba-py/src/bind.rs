@@ -27,7 +27,7 @@ use crate::int;
 use crate::names::{self, find_static};
 use crate::object;
 use crate::string::{self, Text, alloc_text, new_bytes, str_bytes};
-use crate::{Context, Error, Fault, Host, Value, bytearray, float, memoryview, ops};
+use crate::{Context, Error, Fault, Host, Value, bytearray, float, memoryview, ops, seq};
 
 /// The most parameters of a function, without a rest.
 pub const MAX_PARAMS: usize = 12;
@@ -942,6 +942,23 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
                 Err(cx.raise(error))
             }
         }
+    }
+
+    /// The length of a `list` or `tuple`, `TypeError` for anything else.
+    pub fn sequence(&mut self, value: Value) -> Result<usize, Fault> {
+        match seq::items(self.cx.heap, value)? {
+            Some((_, length)) => Ok(length),
+            None => Err(self.cx.raise(Error::WrongArgumentType)),
+        }
+    }
+
+    /// The item at `at` of a `list` or `tuple`.
+    pub fn item(&mut self, value: Value, at: usize) -> Result<Value, Fault> {
+        let item = match seq::items(self.cx.heap, value)? {
+            Some((block, length)) if at < length => self.cx.heap.values(block)?.get(at),
+            _ => None,
+        };
+        item.ok_or_else(|| self.cx.raise(Error::Raised(object::INDEX_ERROR)))
     }
 
     /// Forgets a kept function, if the number is still that of one.

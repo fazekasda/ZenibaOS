@@ -246,9 +246,32 @@ impl<'m> Topics<'m> {
             .filter(|(_, subscription)| self.has_news(subscription))
             .min_by_key(|(_, subscription)| subscription.turn)
             .map(|(key, subscription)| (key, *subscription));
-        let Some((key, mut subscription)) = next else {
+        let Some((key, _)) = next else {
             return Ok(None);
         };
+        let id = SubscriptionId { process, key };
+        let news = self.take_of(id, into)?;
+        Ok(news.map(|news| (id, news)))
+    }
+
+    /// Whether [`Self::take_of`] has something for the subscription.
+    pub fn waiting(&self, id: SubscriptionId) -> Result<bool, Error> {
+        let subscription = self.subscription(id)?;
+        Ok(self.has_news(&subscription))
+    }
+
+    /// The news of one subscription, as [`Self::take`] gives it. `Stale`
+    /// unless the subscription is open.
+    pub fn take_of(
+        &mut self,
+        id: SubscriptionId,
+        into: &mut [u8; TOPIC_VALUE],
+    ) -> Result<Option<News>, Error> {
+        let mut subscription = self.subscription(id)?;
+        if !self.has_news(&subscription) {
+            return Ok(None);
+        }
+        let SubscriptionId { process, key } = id;
         let news = if subscription.lost {
             subscription.lost = false;
             News::PeerGone
@@ -272,7 +295,13 @@ impl<'m> Topics<'m> {
         if let Some(stored) = own.subscriptions.get_mut(key) {
             *stored = subscription;
         }
-        Ok(Some((SubscriptionId { process, key }, news)))
+        Ok(Some(news))
+    }
+
+    fn subscription(&self, id: SubscriptionId) -> Result<Subscription, Error> {
+        let own = self.processes.get(id.process)?;
+        let found = own.subscriptions.iter().find(|(key, _)| *key == id.key);
+        found.map(|(_, found)| *found).ok_or(Error::Stale)
     }
 
     fn has_news(&self, subscription: &Subscription) -> bool {

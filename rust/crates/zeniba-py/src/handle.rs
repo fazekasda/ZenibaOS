@@ -34,6 +34,8 @@ const NUMBER: usize = 0;
 const CLASS: usize = 2;
 const KIND: usize = 3;
 const WORDS: usize = 4;
+/// The words, and behind them the value that a module attaches.
+const SIZE: usize = WORDS + 1;
 /// In the word of the kind: the handle is an iterator.
 const ITERATOR: u32 = 1 << 16;
 
@@ -357,7 +359,7 @@ pub(crate) fn open(heap: &Heap<'_>, value: Value) -> Result<Option<(u16, NonZero
 /// A handle block without a type, for tests of what reads shared buffers.
 #[cfg(test)]
 pub(crate) fn for_tests(heap: &mut Heap<'_>, kind: u16, number: u64) -> Result<Value, Fault> {
-    let value = heap.alloc(Kind::Handle, WORDS)?;
+    let value = heap.alloc(Kind::Handle, SIZE)?;
     set_number(heap, value, number)?;
     let target = heap.raw_mut(value)?.get_mut(KIND);
     *target.ok_or(Fault::Corrupt)? = u32::from(kind);
@@ -639,6 +641,13 @@ impl<'p> Py<'p, '_, '_> {
         memoryview::new_shared(self.cx.heap, handle.block(), len)
     }
 
+    /// The kind of a handle and its number, `None` for the number of a closed
+    /// one. `None` for another value.
+    pub fn handle_parts(&self, value: Value) -> Result<Option<(u16, Option<NonZeroU64>)>, Fault> {
+        let block = parts(self.cx.heap, value)?;
+        Ok(block.map(|block| (block.kind, NonZeroU64::new(block.number))))
+    }
+
     /// Gives an open handle another number, which the host from then on knows
     /// the object by. For a host that keeps the state of an object in its
     /// number.
@@ -662,7 +671,7 @@ impl<'p> Py<'p, '_, '_> {
             Some(_) => ITERATOR,
             None => 0,
         };
-        let value = cx.heap.alloc(Kind::Handle, WORDS)?;
+        let value = cx.heap.alloc(Kind::Handle, SIZE)?;
         let target = cx.heap.raw_mut(value)?.get_mut(CLASS..WORDS);
         target
             .ok_or(Fault::Corrupt)?
@@ -671,6 +680,22 @@ impl<'p> Py<'p, '_, '_> {
             value,
             class: PhantomData,
         })
+    }
+
+    /// Lets a new handle hold `value`, which the collector keeps as long as
+    /// the handle.
+    pub fn attach<T>(&mut self, handle: &NewHandle<T>, value: Value) -> Result<(), Fault> {
+        let mut values = self.cx.heap.values_mut(handle.value)?;
+        match values.set(0, value) {
+            true => Ok(()),
+            false => Err(Fault::Corrupt),
+        }
+    }
+
+    /// What was attached to the handle, if anything.
+    pub fn attached<T: PyClass>(&self, handle: &Handle<T>) -> Result<Option<Value>, Fault> {
+        let value = self.cx.heap.values(handle.value)?.get(0);
+        Ok(value.filter(|value| !value.is_null()))
     }
 
     /// A tuple of a new handle and new `bytes`, such as for `accept`, made
