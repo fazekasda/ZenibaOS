@@ -317,9 +317,15 @@ fn last_part(full: &[u8]) -> &[u8] {
 }
 
 fn run(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    // What was delivered for a wait is not used: the host is asked again.
+    // What was delivered for a wait is not used: the host is asked again, and
+    // told which call this is.
+    let mut resumed = None;
     if frame.len()? > SLOTS {
         frame.pop()?;
+        resumed = Some(frame.waited()?);
+    }
+    if let Some(files) = frame.context().host.files() {
+        files.resume(resumed);
     }
     let step = frame.step()?;
     // A stop is taken in every step: a long `sys.path` makes many without a
@@ -1013,9 +1019,6 @@ fn forget(frame: &mut Native<'_, '_>, _: Value) -> Result<Option<Value>, Fault> 
 /// `execfile(path, globals, locals)`: the code of a file in the namespaces of
 /// `eval`.
 fn execfile(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    if frame.len()? > SLOTS {
-        frame.pop()?;
-    }
     if frame.step()? != SETUP {
         return run(frame);
     }

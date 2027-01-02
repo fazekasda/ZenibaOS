@@ -65,6 +65,10 @@ impl<D: Files> AppFiles<D> {
 }
 
 impl<D: Files> Files for AppFiles<D> {
+    fn resume(&mut self, operation: Option<u32>) {
+        self.drive.resume(operation);
+    }
+
     fn stat(&mut self, path: &[u8]) -> Answer<Stat> {
         let mut into = [0; FULL];
         match self.full(path, &mut into) {

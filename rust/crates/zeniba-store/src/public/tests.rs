@@ -626,3 +626,18 @@ fn a_mark_costs_the_same_for_a_long_file_and_tells_files_apart() {
         })
         .unwrap();
 }
+
+#[test]
+fn a_bounded_session_reads_only_so_far() {
+    let mut cells = formatted(&[("a", b"1")]);
+    let mut flash = SimFlash::new(&mut cells, Part::Public);
+    let mut memory = memory();
+    let mut public = Public::new(&mut memory, &mut flash);
+    assert_eq!(public.mount(), State::Mounted { attempts: 1 });
+    let open = |volume: &mut Session<'_>| volume.open_marked("a").map(|_| ());
+    let past = Err(Error::Flash(flash::Error::Range));
+    assert_eq!(public.bounded_session(1, open), past);
+    // A small volume needs few blocks, and the limit is of one session.
+    assert_eq!(public.bounded_session(32, open), Ok(()));
+    assert_eq!(content(&mut public, "a").unwrap(), b"1");
+}

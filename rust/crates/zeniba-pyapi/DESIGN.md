@@ -206,7 +206,18 @@ Either may wait for the drive. `Found` is a hint: the folder can change before t
 
 **A load always ends.** A probe and a load each wait 5 s for the drive at most, all their waits together, and each wait counts 1 ms at least, so that a drive that puts off every answer cannot hold them. 5 s leave room for a dozen flash changes of 400 ms ahead, and are the time after which an app counts as not responding. The caller gives the time, with each slice, step and delivered answer, and slices or steps again at `load_deadline` or `Probe::deadline`. A wait ends when its answer is delivered, however late the next slice comes. Then the probe says `NoAnswer`, and the runner says `Finished(Err(Broken))` with `OSError: the drive did not answer` as its text. An answer that is delivered at the deadline or later is not taken. While the clock stands still a load cannot end. The watchdog covers that case.
 
-**A process that may not call the volume** has `Remote`. It keeps a call and answers `Later`. Its owner takes the call, carries it to the task that owns the volume, gives the reply to `Remote` and delivers the operation, and the VM makes the same call again. Two calls of a process can be under way: one of the program and one of a call from outside. One read carries 512 bytes. A `Remote` is large for its replies, so the image keeps them in a static and lends one to each process: built on the stack it took most of core 1's.
+**A process that may not call the volume** has `Remote`. It keeps a call and answers `Later`. Its owner takes the call, carries it to the task that owns the volume, gives the reply to `Remote` and delivers the operation, and the VM makes the same call again. One read carries 512 bytes. A `Remote` is large for its replies, so the image keeps them in a static and lends one to each process: built on the stack it took most of core 1's.
+
+**Each call has a number of its own**, also two that ask for the same thing, and no reply answers a call other than its own. The VM says with `Files::resume` which call it makes again. A call can be given up at any wait: an exception ends the frame, or the process ends. The owner then forgets it when `Runner::expects` no longer says its number. A reply opens nothing, so a forgotten one has nothing to close.
+
+| State | Comes from | Goes to |
+| --- | --- | --- |
+| Kept | a new call; `keep`, when the task had no room | Sent at `take` |
+| Sent | `take` | Replied at `reply` |
+| Replied | `reply` | gone when the call is made again with its number |
+| gone | `forget`, `clear`, or a new call that finds no free place and takes that of a reply | a late `reply` finds nothing |
+
+A `Remote` keeps three calls: one of the program, one of a call from outside, and one that was given up and not yet forgotten. Numbers go on from one process of a slot to the next.
 
 **Operation numbers** of the drive are the business of whoever owns the drive, and are unique across all processes. Those of `Remote` are the process's own, so there a reply is for the process and the number together. A number is free again only when the hardware has finished with it, or its answer was delivered. So the late answer of a read for a process that is gone has a number that no later process waits for.
 
@@ -216,7 +227,7 @@ Either may wait for the drive. `Found` is a hint: the folder can change before t
 
 **Case.** FAT compares names without case. `main.py` is found as `MAIN.PY`, and `import Foo` finds `foo.py`. `import Foo, foo` then runs the file twice and gives two modules, where a system with case raises `ImportError` for one of them. No check of a path depends on the case: the rules above look at the shape of a part, and the folder of the app is put in front by the system.
 
-**The drive** is any `Files` that takes paths from its root. `FatDrive` is that for the public volume of `zeniba-store`. It answers at once, and opens the volume for each call, so it is for the task that owns the volume. Its mark of a file comes from the first cluster, the size and the time of the folder entry. The driver does not say where a file begins, so the mark reads its first block and no more of the chain. The time has steps of 2 s, and a writer without a clock leaves it the same. So a file rewritten in place at its old size while it loads can go unseen, and what loads is then a mixture of both.
+**The drive** is any `Files` that takes paths from its root. `FatDrive` is that for the public volume of `zeniba-store`. It answers at once, and opens the volume for each call, so it is for the task that owns the volume. One call reads at most 1,024 blocks of 512 bytes, which is a folder of 16,000 entries or the chain of a file of several MB, and fails with `EIO` past that. At that size the copies from the flash and the comparison of names are estimated at under 50 ms; no badge has measured it. The task that carries the calls yields after each one, so the other tasks of its executor wait for one call at most. Its mark of a file comes from the first cluster, the size and the time of the folder entry. The driver does not say where a file begins, so the mark reads its first block and no more of the chain. The time has steps of 2 s, and a writer without a clock leaves it the same. So a file rewritten in place at its old size while it loads can go unseen, and what loads is then a mixture of both.
 
 ## Owners
 

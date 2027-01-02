@@ -50,7 +50,8 @@ use crate::drive::{ASKS, FOUND, Looked, REPLIES};
 
 /// Apps to start with the system, for a badge run: where, and the folder under
 /// `rust-apps/` on the drive. In the background the program is the one that
-/// `app.json` names there. The number of each app is its place here, from 1.
+/// `app.json` names there. The number of each app is the first place of its
+/// folder here, from 1.
 #[cfg(not(feature = "test-app"))]
 pub const TEST_APPS: &[(Place, &str)] = &[];
 #[cfg(feature = "test-app")]
@@ -186,7 +187,8 @@ unsafe fn load(
         let remote = &mut *memory.remotes.add(at);
         remote.clear();
         let files = AppFiles::new(remote, folder).map_err(|_| Cause::Broken)?;
-        let host = (*memory.hosts.add(at)).write(ProcessHost::new(Badge { ipc, files }));
+        let badge = Badge { ipc, files, folder };
+        let host = (*memory.hosts.add(at)).write(ProcessHost::new(badge));
         (
             arena,
             &mut *memory.stacks.add(at),
@@ -203,6 +205,7 @@ pub struct Badge {
     ipc: &'static Lock,
     /// The folder of the app. Its calls are carried to [`crate::drive`].
     files: AppFiles<&'static mut Remote>,
+    folder: &'static str,
 }
 
 impl Platform for Badge {
@@ -228,6 +231,10 @@ impl Platform for Badge {
 
     fn ipc<R>(&mut self, with: impl FnOnce(&mut Ipc<'_>, Time) -> R) -> R {
         with_ipc(self.ipc, with)
+    }
+
+    fn app_name(&self) -> &str {
+        self.folder
     }
 }
 
@@ -396,10 +403,20 @@ async fn own(ipc: &'static Lock, memory: Memory, side: usize, party: Party) -> !
 fn send_asks(owner: &mut Owner<'static, Badge, 2>) -> bool {
     for runner in owner.runners() {
         let process = runner.id();
+        // A call that the program has given up must not take a place, and its
+        // reply is for nobody.
+        let Some(host) = runner.host() else {
+            continue;
+        };
+        let calls = host.platform.files.drive.operations();
+        let given_up = calls.map(|call| call.filter(|&call| !runner.expects(call)));
         let Some(host) = runner.host() else {
             continue;
         };
         let remote = &mut host.platform.files.drive;
+        for operation in given_up.into_iter().flatten() {
+            remote.forget(operation);
+        }
         loop {
             if ASKS.is_full() {
                 return true;
@@ -552,6 +569,12 @@ impl System {
                 return;
             }
         };
+        // One number for each folder, so that its failures have one history
+        // wherever it runs.
+        let number = TEST_APPS
+            .iter()
+            .position(|(_, other)| other == folder)
+            .unwrap_or(number);
         if let Some(kept) = self.found.get_mut(number) {
             *kept = Some(found);
         }

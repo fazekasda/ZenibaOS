@@ -2,6 +2,7 @@
 //! [`TEST_APPS`] for the supervisor, and then the files that the processes ask
 //! their owners for (`zeniba_pyapi::app`).
 
+use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::Instant;
@@ -57,5 +58,8 @@ pub async fn drive(volume: Public<'static, Blocking>, apps: bool, front: bool) {
         if let Some(channel) = REPLIES.get(side(process.slot())) {
             channel.send((process, operation, reply)).await;
         }
+        // Requests and room can both stay ready, and the other tasks of this
+        // executor must get their turn between two of them.
+        yield_now().await;
     }
 }

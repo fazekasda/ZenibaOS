@@ -43,7 +43,8 @@ LIMITS = {"first": 20, "second": 8, "planted": 12, "timers": 12, "app": 12}
 # one read of the drive.
 APP = {
     "app.json": '{"background": "back.py"}\n',
-    "main.py": "import time\nimport helper\nprint('app: front says %d' % helper.total())\n"
+    "main.py": "import time\nimport helper\nimport zeniba\nprint('app: front says %d' % helper.total())\n"
+               "print('app: name is %s' % zeniba.name())\n"
                "while True:\n    time.sleep_ms(50)\n",
     "back.py": "import time\nimport helper\nprint('app: back says %d' % helper.total())\n"
                "while True:\n    time.sleep_ms(50)\n",
@@ -205,7 +206,7 @@ class Check:
         # HOME is the system's, whatever app is in front.
         self.press(s, "home")
         log = self.play(s, flash, "input: Home(Release)", 1,
-                        ["app: front says 41", "app: back says 41"])
+                        ["app: front says 41", "app: back says 41", "app: name is boot-check"])
         if "crash " in log:
             self.failures.append("app: the console shows a fault")
         self.stacks("app", log)

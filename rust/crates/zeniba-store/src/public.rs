@@ -236,10 +236,22 @@ impl<'m, F: Flash> Public<'m, F> {
         &mut self,
         calls: impl FnOnce(&mut Session<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        self.bounded_session(u32::MAX, calls)
+    }
+
+    /// A [`Public::session`] that fails once it has read `blocks` blocks of
+    /// 512 bytes, so that it takes a bounded time. For one that only reads: a
+    /// write would stop in the middle of a change.
+    pub fn bounded_session<T>(
+        &mut self,
+        blocks: u32,
+        calls: impl FnOnce(&mut Session<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         if !matches!(self.state, State::Mounted { .. }) {
             return Err(Error::NotMounted);
         }
         self.cache.reset();
+        self.cache.limit(blocks);
         let mut token = MountToken::new();
         let device: &mut Device<'_> = &mut self.cache;
         // Names compare as in V1, which folds more than ASCII.

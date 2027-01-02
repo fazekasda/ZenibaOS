@@ -9,9 +9,10 @@ use super::files::FULL;
 
 /// Bytes that one read carries. The VM asks again for the rest of a piece.
 pub const CHUNK: usize = 512;
-/// Calls of one process that can be under way: one of the program and one of
-/// a call from outside, which can wait for files at the same time.
-const OPEN: usize = 2;
+/// Calls of one process that are kept: one of the program and one of a call
+/// from outside, which can wait for files at the same time, and one that has
+/// been given up and not yet forgotten.
+pub const OPEN: usize = 3;
 const EIO: i32 = 5;
 /// The numbers of operations of the drive, as `Platform::files` asks.
 const FIRST: u32 = 1 << 31;
@@ -105,7 +106,11 @@ struct Open {
 /// for the process and the number together.
 pub struct Remote {
     open: [Option<Open>; OPEN],
+    /// Goes on from one process to the next, so that no reply for a call of an
+    /// old one is taken.
     count: u32,
+    /// The operation of the call that is made again, if the next one is.
+    resumed: Option<u32>,
 }
 
 impl Remote {
@@ -113,6 +118,7 @@ impl Remote {
         Self {
             open: [const { None }; OPEN],
             count: 0,
+            resumed: None,
         }
     }
 
@@ -120,7 +126,23 @@ impl Remote {
     /// the stack: the replies make it large.
     pub fn clear(&mut self) {
         self.open.fill(None);
-        self.count = 0;
+        self.resumed = None;
+    }
+
+    /// The operations of the calls that are kept, for the sweep: a call that
+    /// the program no longer expects is told to [`Remote::forget`].
+    pub fn operations(&self) -> [Option<u32>; OPEN] {
+        self.open.map(|open| open.map(|open| open.operation))
+    }
+
+    /// Drops a call that was given up, with its reply if that has come. A
+    /// reply that comes later finds nothing.
+    pub fn forget(&mut self, operation: u32) {
+        for place in &mut self.open {
+            if place.is_some_and(|open| open.operation == operation) {
+                *place = None;
+            }
+        }
     }
 
     /// A call that is to be carried to the volume, with its operation.
@@ -162,10 +184,15 @@ impl Remote {
 
     /// The reply to this call, or what the VM gets while there is none.
     fn call<T>(&mut self, path: &[u8], call: Call) -> Result<Reply, Answer<T>> {
+        let resumed = self.resumed.take();
         let Some(ask) = Ask::new(path, call) else {
             return Err(Answer::Failed(EIO));
         };
-        let same = |open: &Option<Open>| open.is_some_and(|open| open.ask.same(&ask));
+        // Only the call that is made again gets a reply: an equal one of
+        // another frame, or a later one, is a call of its own.
+        let same = |open: &Option<Open>| {
+            open.is_some_and(|open| Some(open.operation) == resumed && open.ask.same(&ask))
+        };
         if let Some(place) = self.open.iter_mut().find(|open| same(open))
             && let Some(open) = *place
         {
@@ -204,6 +231,10 @@ impl Default for Remote {
 }
 
 impl Files for Remote {
+    fn resume(&mut self, operation: Option<u32>) {
+        self.resumed = operation;
+    }
+
     fn stat(&mut self, path: &[u8]) -> Answer<Stat> {
         match self.call(path, Call::Stat) {
             Ok(Reply::Stat(stat)) => Answer::Now(stat),
