@@ -18,12 +18,16 @@ embassy-time.workspace = true
 static_cell.workspace = true
 zeniba-board = { path = "../zeniba-board" }
 zeniba-core = { path = "../zeniba-core" }
+zeniba-py = { path = "../zeniba-py" }
+zeniba-pyapi = { path = "../zeniba-pyapi" }
 zeniba-store = { path = "../zeniba-store" }
 zeniba-ui = { path = "../zeniba-ui" }
 
 [features]
 # A panic 5 s after the start, for the check in `rust/boot-check` only.
 plant = []
+# Short timers on core 1 without an end, for the check in `rust/boot-check` only.
+timers = []
 
 [[bin]]
 name = "zeniba-image"

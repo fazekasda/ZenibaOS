@@ -183,3 +183,17 @@ GPIO0 to 3 on PWM slices 0 and 1, 250 MHz / 65535 = 3.8 kHz. The compare value i
 ### To check on a badge
 
 Both readings against a meter, the reference's counts, which way the light sensor counts, the pin of USB power with and without a cell, and the lights.
+
+## Executors
+
+Each core has its thread executor and, above it, an interrupt executor at priority P2 (`src/executors.rs`). Core 0 runs the display on the interrupt executor, so that a process on the thread executor cannot make it miss the 7.5 ms. Core 1 runs the background processes there, and a job below them on the thread executor. The owner of the background processes rests when a job waits or the thread executor has been silent for 250 ms.
+
+Either core can wake any task of the other, also by chance: setting a timer wakes what else is due in the one queue. So both cores take their FIFO interrupt (`src/core1.rs`). The watchdog has a party for the thread executor and for the interrupt executor of each core.
+
+After a restart by a fault, the watchdog's included, the app in front is not started by itself, as it is the likely cause. A background program is, until the safe start.
+
+The image fills both stacks with a mark at the start, and each core reads how deep its own has been. A mark is a lower bound, as a large frame whose lowest part stays unwritten can be missed. The 4 KB that `rust/boot-check` wants free cover that.
+
+`rust/boot-check` boots this with no program: the display on the interrupt executor, the tasks at rest and the four parties of the watchdog. It also boots the image with short timers on core 1 (feature `timers`), with which core 1 wakes tasks of core 0 all the time. In the emulator, with programs set by hand, these have run: loading, slices, a program that fails and its restart from the error page, a failing background program, a program that does not answer (page, pause, Stop), HOME on a running app and a job beside busy programs. The Wait answer, a full outbox, `on_exit` and a process that draws have not. No badge has run this.
+
+Two gaps are left until `zeniba-ui` says more with its answers. `Event::Answered` names the rank of a page and not the page, so the supervisor task takes it for the newest page of that rank, and an answer to an old page can act on a new one. `Input::Home` names no process, so a HOME that waits in its queue can end an app that took the foreground after the press.

@@ -150,10 +150,13 @@ impl<'m> System<'m> {
         match order {
             Order::Pause(_) => self.paused = true,
             Order::Resume(_) => self.paused = false,
-            Order::Exit(id, _) => {
+            Order::Exit(id, until) => {
                 self.paused = false;
                 assert!(self.here.is_some(), "on_exit of a process that is away");
-                self.exits += 1;
+                // As `Owner::order` does: too late starts no `on_exit`.
+                if self.now < until.0 {
+                    self.exits += 1;
+                }
                 let orders = self.supervisor.exited(id).unwrap();
                 self.orders(orders);
             }
@@ -203,7 +206,7 @@ impl<'m> System<'m> {
         };
         self.here = Some(back.process);
         let now = Time(self.now);
-        let returned = self.custody.returned(back.op, back.result, now).unwrap();
+        let returned = self.custody.returned(back.op, back.result).unwrap();
         self.paused = returned.paused;
         match returned.then {
             Then::Result(result) => {
@@ -214,7 +217,6 @@ impl<'m> System<'m> {
                 }
             }
             Then::Exit(until) => self.carry(Order::Exit(self.id, until)),
-            Then::AwaitDrop => self.time_passes(0),
             Then::Drop => self.carry(Order::Drop(self.id)),
         }
     }
@@ -255,7 +257,7 @@ fn a_job_ends_and_its_result_is_the_operations() {
     assert_eq!(system.here.as_ref().map(|p| p.work), Some(16 + 32 + 64));
     assert_eq!(system.ipc.operations.take(system.op), Ok(Some(RESULT)));
     assert_eq!(system.custody.away(system.id), None);
-    assert_eq!(system.custody.returned(system.op, None, Time(0)), None);
+    assert_eq!(system.custody.returned(system.op, None), None);
 }
 
 #[test]
@@ -591,6 +593,6 @@ fn a_second_exit_keeps_the_time_of_the_first() {
     assert_eq!(system.custody.order(first), Do::Cancel(system.op));
     let second = Order::Exit(system.id, Time(900));
     assert_eq!(system.custody.order(second), Do::Later);
-    let returned = system.custody.returned(system.op, None, Time(500));
-    assert_eq!(returned.map(|r| r.then), Some(Then::AwaitDrop));
+    let returned = system.custody.returned(system.op, None);
+    assert_eq!(returned.map(|r| r.then), Some(Then::Exit(Time(500))));
 }

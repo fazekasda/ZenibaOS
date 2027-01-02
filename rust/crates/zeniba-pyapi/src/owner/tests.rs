@@ -8,6 +8,7 @@ use std::vec;
 use std::vec::Vec;
 
 use zeniba_core::Event;
+use zeniba_core::jobs::{Custody, Do, Then};
 use zeniba_core::supervisor::{App, Cause, Place, Starter, State};
 use zeniba_py::module::ModuleList;
 use zeniba_py::{Answer, Files, Frame, Stat, Value};
@@ -711,4 +712,36 @@ fn an_on_exit_gets_no_turn_at_the_time_of_exit() {
         }
         assert_eq!(system.written(), written, "{started}");
     }
+}
+
+/// A job that gives its process back after the time of `Exit` has passed: the
+/// owner hears of the `Exit` then, and a wake-up runs nothing before `Drop`.
+#[test]
+fn a_process_back_from_a_job_after_the_time_of_exit_gets_no_turn() {
+    const SLEEPS: &str = "import time\nprint('a')\nwhile True:\n    \
+                          time.sleep_ms(2)\n    print('t')\n";
+    let mut system = System::new(&[SLEEPS]);
+    let id = system.start(Place::Foreground, 0);
+    while !system.written().contains('a') {
+        system.turn();
+    }
+    let mut custody = Custody::new();
+    let op = system.ipc.lock().operations.open(id).unwrap();
+    assert_eq!(custody.lend(op), Ok(false));
+    let until = Time(system.now().0 + 500);
+    assert_eq!(custody.order(Order::Exit(id, until)), Do::Cancel(op));
+    NOW.with(|now| now.set(until.0 * 1000 + 100_000));
+    let then = custody.returned(op, None).map(|back| back.then);
+    assert_eq!(then, Some(Then::Exit(until)));
+    let said = system
+        .front
+        .order(Order::Exit(id, until), &mut system.clock);
+    assert_eq!(said, Some(Report::Exited(id)));
+    let written = system.written();
+    for _ in 0..5 {
+        system.front.wake(FG);
+        let did = system.front.turn(&mut system.clock, None);
+        assert_eq!(did, Did::Rest { until_us: None });
+    }
+    assert_eq!(system.written(), written);
 }
