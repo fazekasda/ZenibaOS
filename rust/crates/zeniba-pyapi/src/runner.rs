@@ -365,7 +365,7 @@ impl<'m, P: Platform> Runner<'m, P> {
     /// The facts of the failure, `None` without one.
     pub fn facts(&mut self) -> Option<&Failure> {
         let failure = &self.host()?.failure;
-        (!failure.class.as_str().is_empty()).then_some(failure)
+        failure.said().then_some(failure)
     }
 
     /// The end of the traceback of the failure, for the error page and the
@@ -583,6 +583,11 @@ impl<'m, P: Platform> Runner<'m, P> {
             host.error_from = 0;
             host.error_len = 0;
             host.error_cut = false;
+            host.failure = Failure::EMPTY;
+            host.failure.begin(ReportPart::Class);
+            host.failure.push(b"OSError");
+            host.failure.begin(ReportPart::Message);
+            host.failure.push(b"the drive did not answer");
             host.keep_error(NO_ANSWER);
             host.platform.write(NO_ANSWER);
         }
