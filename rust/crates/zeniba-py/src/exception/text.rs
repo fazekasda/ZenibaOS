@@ -722,6 +722,7 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         }
         Error::NumberTooLong => one(b"number too long"),
         Error::SeparatorTooLong => one(b"separator too long"),
+        Error::EveryRange => one(b"every must be 1 to 8388607"),
         Error::InvalidArgument => one(b"[Errno 22] EINVAL"),
         Error::Busy => one(b"[Errno 16] EBUSY"),
         Error::NotPermitted => one(b"[Errno 1] EPERM"),

@@ -335,6 +335,8 @@ pub enum Error {
     Busy,
     /// `OSError: [Errno 1] EPERM`.
     NotPermitted,
+    /// `ValueError: every must be 1 to 8388607`, of `zeniba.events`.
+    EveryRange,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -459,6 +461,7 @@ impl Error {
             | Self::JsonSyntax
             | Self::NumberTooLong
             | Self::SeparatorTooLong
+            | Self::EveryRange
             | Self::SeparatorsLength(_) => object::VALUE_ERROR,
             Self::TicksOverflow => object::OVERFLOW_ERROR,
             Self::MktimeLength => object::TYPE_ERROR,
@@ -701,6 +704,8 @@ impl Error {
             Self::SeparatorTooLong => none(133),
             Self::Busy => none(135),
             Self::NotPermitted => none(136),
+            // 137 is of `ipc`.
+            Self::EveryRange => none(138),
         }
     }
 
@@ -877,6 +882,7 @@ impl Error {
             134 => Self::CannotMake(first),
             135 => Self::Busy,
             136 => Self::NotPermitted,
+            138 => Self::EveryRange,
             _ => return None,
         })
     }

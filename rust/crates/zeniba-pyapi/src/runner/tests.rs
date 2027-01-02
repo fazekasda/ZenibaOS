@@ -1622,7 +1622,10 @@ struct Model {
     made: [u64; 2],
     /// When the object that is there now was made, and its ticks.
     ticks: [(u64, u64); 2],
-    buttons: u32,
+    /// When the last two ticks of each object that is there now were shown.
+    last: [[u64; 2]; 2],
+    /// How many events each button has given.
+    buttons: [u32; 5],
     waited: u32,
 }
 
@@ -1643,11 +1646,15 @@ impl Model {
                 "new" => {
                     self.made[object] = of;
                     self.ticks[object] = (number(), 0);
+                    self.last[object] = [0; 2];
                 }
                 "wait" => self.waited += 1,
                 // Only a close ends a wait without an event.
                 "closed" => assert!(of < self.made[object], "{}", context()),
-                "button" => self.buttons += 1,
+                "button" => {
+                    let _at = number();
+                    self.buttons[number() as usize] += 1;
+                }
                 // Old objects have no say: a call can replace one before
                 // its last tick is shown.
                 "tick" if of < self.made[object] => {}
@@ -1659,6 +1666,7 @@ impl Model {
                     let now = number();
                     let (made, count) = &mut self.ticks[object];
                     *count += 1;
+                    self.last[object] = [self.last[object][1], now];
                     let fit = (now - *made) / Self::EVERY[object] + 1;
                     assert!(*count <= fit, "{}\n{}", context(), written);
                 }
@@ -1678,9 +1686,9 @@ fn two_waits_match_a_model() {
         o = [(zeniba.events(every=e), 0) for e in every]\n\
         def read(i):\n    \
             e, made = o[i]\n    \
-            try:\n        kind = next(e)[0]\n    \
+            try:\n        kind, what = next(e)\n    \
             except OSError:\n        print('closed', i, made)\n        return\n    \
-            print('tick' if kind == 3 else 'button', i, made, time.ticks_ms())\n\
+            print('tick' if kind == 3 else 'button', i, made, time.ticks_ms(), what)\n\
         def f(x):\n    i = x % 2\n    a = x // 2\n    \
             if a == 0:\n        read(i)\n    \
             elif a == 1:\n        e, made = o[i]\n        e.close()\n        \
@@ -1704,7 +1712,7 @@ fn two_waits_match_a_model() {
         let number = one.kept();
         let id = one.runner.id();
         let mut model = Model::default();
-        let mut presses = 0;
+        let mut presses = [0; 5];
         for step in 0..150 {
             match below(8) {
                 0..=3 => {
@@ -1716,7 +1724,7 @@ fn two_waits_match_a_model() {
                     for down in [true, false] {
                         let wake = one.ipc.lock().events.button(id, button, down);
                         asleep &= !wake.unwrap().contains(id.slot());
-                        presses += 1;
+                        presses[button as usize] += 1;
                     }
                 }
                 // The process is not sliced for a while.
@@ -1736,6 +1744,13 @@ fn two_waits_match_a_model() {
                 model.read(&mut one, seed);
                 assert!(model.waited > before + 4, "seed {seed}, step {step}");
                 assert_eq!(model.buttons, presses, "seed {seed}, step {step}");
+                // With nothing else to do, the ticks of the slower object
+                // come in its rhythm.
+                let [before, now] = model.last[1];
+                if before > 0 {
+                    let apart = (now - before) % Model::EVERY[1];
+                    assert!(!(3..=67).contains(&apart), "seed {seed}, step {step}");
+                }
             }
         }
     }
@@ -1755,4 +1770,15 @@ fn a_tick_comes_after_a_pause_of_weeks() {
     let end = one.now + 1000;
     one.owned_until(&mut asleep, end);
     assert_eq!(one.written(), "3\n3\n3\n");
+}
+
+#[test]
+fn a_bad_interval_says_what_is_wrong() {
+    let mut one = One::new(
+        "import zeniba\nfor every in (0, 8388608):\n    try:\n        zeniba.events(every)\n    \
+         except ValueError as error:\n        print(error)\n",
+    );
+    assert_eq!(one.end(), Turn::Finished(Ok(())));
+    let line = "every must be 1 to 8388607\n";
+    assert_eq!(one.written(), std::format!("{line}{line}"));
 }

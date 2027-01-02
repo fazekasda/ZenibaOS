@@ -13,7 +13,7 @@ pub mod zeniba {
     use zeniba_core::{BUTTON_PRESS, BUTTON_RELEASE};
     use zeniba_py::bind::{Callable, Head, Py, Waits};
     use zeniba_py::handle::{Handle, NewHandle};
-    use zeniba_py::{Error, Fault, object};
+    use zeniba_py::{Error, Fault};
 
     use super::Value;
     use crate::process::{
@@ -55,7 +55,7 @@ pub mod zeniba {
         #[py(default = None)] every: Option<u32>,
     ) -> Result<NewHandle<Events>, Fault> {
         if every.is_some_and(|every| every == 0 || every > EVERY_MAX) {
-            return Err(py.raise(Error::Raised(object::VALUE_ERROR)));
+            return Err(py.raise(Error::EveryRange));
         }
         let every = every.unwrap_or(0);
         let handle = py.new_handle::<Events>()?;
