@@ -19,6 +19,7 @@ pub use zeniba_macros::py_module;
 
 pub mod app;
 pub mod badge;
+pub mod draw;
 pub mod failure;
 pub mod owner;
 mod peers;
@@ -41,7 +42,7 @@ macro_rules! modules {
     };
 }
 
-modules!(badge::zeniba, talk::ipc);
+modules!(badge::zeniba, talk::ipc, draw::draw);
 
 #[cfg(test)]
 mod tests;

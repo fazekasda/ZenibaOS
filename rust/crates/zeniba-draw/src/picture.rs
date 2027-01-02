@@ -25,7 +25,8 @@ pub type Low = [LowRow; LOW_HEIGHT];
 #[derive(Clone, Copy)]
 enum Base<'a> {
     High(&'a [Row]),
-    Low(&'a Low),
+    /// `LOW_HEIGHT` rows.
+    Low(&'a [LowRow]),
 }
 
 /// Whole rows of the panel, from [`Picture::top`] down.
@@ -46,6 +47,11 @@ impl<'a> Picture<'a> {
 
     pub fn low(frame: &'a Low) -> Self {
         Self::whole(Base::Low(frame))
+    }
+
+    /// [`Picture::low`] of a part of a larger buffer.
+    pub(crate) fn low_rows(rows: &'a [LowRow]) -> Self {
+        Self::whole(Base::Low(rows))
     }
 
     fn whole(base: Base<'a>) -> Self {

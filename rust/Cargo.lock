@@ -1507,6 +1507,7 @@ name = "zeniba-pyapi"
 version = "0.0.0"
 dependencies = [
  "zeniba-core",
+ "zeniba-draw",
  "zeniba-macros",
  "zeniba-py",
  "zeniba-store",

@@ -7,9 +7,11 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
-use zeniba_core::Event;
 use zeniba_core::jobs::{Custody, Do, Then};
 use zeniba_core::supervisor::{App, Cause, Place, Starter, State};
+use zeniba_core::{Event, Generations};
+use zeniba_draw::frame::Frame as Pixels;
+use zeniba_draw::picture::{HEIGHT, WIDTH};
 use zeniba_py::module::ModuleList;
 use zeniba_py::{Answer, Files, Frame, Stat, Value};
 
@@ -37,6 +39,7 @@ static MODULES: ModuleList = ModuleList::new(&[
     &net::MODULE,
     &crate::badge::zeniba::MODULE,
     &crate::talk::ipc::MODULE,
+    &crate::draw::draw::MODULE,
 ]);
 
 type Written = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
@@ -1208,4 +1211,356 @@ fn an_exception_of_ipc_keeps_its_text() {
         "[Errno 2] ENOENT\n2 (2,)\n[Errno 2] ENOENT\n\
          [Errno 110] ETIMEDOUT [Errno 104] ECONNRESET [Errno 16] EBUSY\n[Errno 105] ENOBUFS\n"
     );
+}
+
+/// Who keeps the frame of the screen for the owner of the foreground, as the
+/// supervisor and the display do on the badge.
+struct Screen {
+    owner: Owner<'static, Out, 2>,
+    clock: Clock,
+    ipc: testing::Shared,
+    /// Where the frame is when neither the owner nor the process has it.
+    kept: Option<Pixels<'static>>,
+    shown: Option<(ProcessId, Pixels<'static>)>,
+    wanted: Option<ProcessId>,
+    id: ProcessId,
+    ids: Generations,
+    written: Written,
+}
+
+impl Screen {
+    fn new(source: &str) -> Self {
+        NOW.with(|now| now.set(0));
+        let memory = Box::leak(Box::new([[0; WIDTH]; HEIGHT]));
+        let mut ids = Generations::new();
+        let mut screen = Self {
+            owner: Owner::new(),
+            clock: Clock::default(),
+            ipc: testing::Shared::default(),
+            kept: Some(Pixels::new(memory)),
+            shown: None,
+            wanted: None,
+            id: ids.issue(Slot::Foreground),
+            ids,
+            written: Default::default(),
+        };
+        screen.load(source);
+        screen
+    }
+
+    fn load(&mut self, source: &str) {
+        let out = Out::new(&self.written, &self.ipc, &Woken::default());
+        let program = Program::Source(source.as_bytes(), "app.py");
+        let runner = runner(self.id, out, program).unwrap();
+        assert!(self.owner.take(runner).is_ok());
+    }
+
+    fn turn(&mut self) {
+        self.owner.turn(&mut self.clock, None);
+    }
+
+    /// Hands the frame to the process if it waits for it.
+    fn give(&mut self) {
+        if self.wanted == Some(self.id)
+            && let Some(frame) = self.kept.take()
+            && let Err(frame) = self.owner.give_frame(self.id, frame)
+        {
+            self.kept = Some(frame);
+        }
+    }
+
+    /// Takes what the owner says, if there is room for it.
+    fn take(&mut self, room: bool) {
+        let Some(out) = self.owner.frame_out() else {
+            return;
+        };
+        if !room {
+            self.owner.frame_unsent(out);
+            return;
+        }
+        match out {
+            FrameOut::Want(id) => self.wanted = Some(id),
+            FrameOut::Lend(id, frame) => {
+                assert!(self.shown.replace((id, frame)).is_none());
+            }
+            FrameOut::Free(frame) => {
+                assert!(self.kept.replace(frame).is_none());
+            }
+        }
+    }
+
+    /// The panel has the picture.
+    fn back(&mut self) {
+        if let Some((_, frame)) = self.shown.take() {
+            assert!(self.kept.replace(frame).is_none());
+        }
+    }
+
+    fn holders(&mut self) -> usize {
+        let held = self.owner.runner(self.id).is_some_and(|runner| {
+            let host = runner.host().unwrap();
+            host.state.screen.frame.is_some()
+        });
+        let under_way = matches!(self.owner.out, Some(FrameOut::Lend(..) | FrameOut::Free(_)));
+        usize::from(held)
+            + usize::from(under_way)
+            + usize::from(self.kept.is_some())
+            + usize::from(self.shown.is_some())
+    }
+
+    fn written(&self) -> String {
+        String::from_utf8(self.written.lock().unwrap().clone()).unwrap()
+    }
+
+    /// Turns with all that the supervisor and the display do, until the
+    /// process has written `text`.
+    fn until(&mut self, text: &str) {
+        for _ in 0..2000 {
+            if self.written().contains(text) {
+                return;
+            }
+            self.turn();
+            self.take(true);
+            self.give();
+            self.back();
+        }
+        panic!("{}", self.written());
+    }
+
+    fn drop_process(&mut self) {
+        let dropped = self.owner.order(Order::Drop(self.id), &mut self.clock);
+        assert_eq!(dropped, Some(Report::Dropped(self.id)));
+    }
+}
+
+const DRAWS: &str = "import draw
+f = draw.frame()
+print('has it')
+n = 0
+while True:
+    f.clear(n)
+    f.fill_rect(1, 2, 3, 4, draw.RED)
+    f.text('frame', 0, 0)
+    n += 1
+    if n % 7 == 0:
+        f = draw.frame(n % 2 == 0)
+        f.present()
+";
+
+#[test]
+fn the_frame_always_has_exactly_one_holder() {
+    let (mut shows, mut drops) = (0, 0);
+    for seed in 1..=60_u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15_u64);
+        let mut screen = Screen::new(DRAWS);
+        for step in 0..600 {
+            match random(&mut state, 16) {
+                0..=4 => screen.turn(),
+                5 | 6 => screen.give(),
+                7 | 8 => screen.take(true),
+                9 => screen.take(false),
+                10 => screen.back(),
+                11 => {
+                    let order = Order::Pause(screen.id);
+                    screen.owner.order(order, &mut screen.clock);
+                }
+                12 => {
+                    let order = Order::Resume(screen.id);
+                    screen.owner.order(order, &mut screen.clock);
+                }
+                13 if random(&mut state, 8) == 0 => {
+                    screen.drop_process();
+                    drops += 1;
+                    screen.wanted = None;
+                    screen.id = screen.ids.issue(Slot::Foreground);
+                    screen.load(DRAWS);
+                }
+                _ => shows += usize::from(screen.shown.is_some()),
+            }
+            assert_eq!(screen.holders(), 1, "seed {seed}, step {step}");
+        }
+        screen.drop_process();
+        screen.take(true);
+        screen.back();
+        assert!(screen.kept.is_some(), "seed {seed}");
+    }
+    assert!(shows > 100 && drops > 20, "{shows} {drops}");
+}
+
+/// A loop that never shows holds the frame until a page takes it, and goes on
+/// with it afterwards.
+#[test]
+fn a_pause_takes_the_frame_between_two_slices_and_the_loop_goes_on() {
+    let source = "import draw
+f = draw.frame()
+while True:
+    f.clear(draw.GREEN)
+";
+    let mut screen = Screen::new(source);
+    for _ in 0..400 {
+        screen.turn();
+        screen.take(true);
+        screen.give();
+    }
+    assert!(screen.kept.is_none());
+    let order = Order::Pause(screen.id);
+    screen.owner.order(order, &mut screen.clock);
+    screen.take(true);
+    assert!(screen.shown.is_some(), "the page has the frame");
+    let resume = Order::Resume(screen.id);
+    screen.owner.order(resume, &mut screen.clock);
+    // Without the frame it gets no turn.
+    assert!(matches!(
+        screen.owner.turn(&mut screen.clock, None),
+        Did::Rest { .. }
+    ));
+    screen.back();
+    screen.give();
+    assert!(matches!(
+        screen.owner.turn(&mut screen.clock, None),
+        Did::Ran(_)
+    ));
+    assert_eq!(screen.holders(), 1);
+}
+
+/// HOME ends a program at once while it has no turn for want of the frame,
+/// and one that ends cannot draw.
+#[test]
+fn a_program_without_the_frame_ends_and_cannot_draw_in_on_exit() {
+    let source = "import draw, zeniba
+f = draw.frame()
+def end():
+    try:
+        f.clear()
+    except OSError as error:
+        print('away', error.errno)
+    try:
+        f.present()
+    except OSError:
+        print('away too')
+zeniba.on_exit(end)
+print('has it')
+while True:
+    f.clear(draw.GREEN)
+";
+    let mut screen = Screen::new(source);
+    screen.until("has it");
+    let pause = Order::Pause(screen.id);
+    screen.owner.order(pause, &mut screen.clock);
+    let resume = Order::Resume(screen.id);
+    screen.owner.order(resume, &mut screen.clock);
+    let did = screen.owner.turn(&mut screen.clock, None);
+    assert_eq!(did, Did::Rest { until_us: None });
+    let until = Time(NOW.with(|now| now.get()) / 1000 + 500);
+    let exit = Order::Exit(screen.id, until);
+    assert_eq!(screen.owner.order(exit, &mut screen.clock), None);
+    for _ in 0..200 {
+        screen.turn();
+    }
+    assert_eq!(screen.written(), "has it\naway 1\naway too\n");
+    screen.drop_process();
+    assert_eq!(screen.holders(), 1);
+}
+
+#[test]
+fn a_frame_that_was_collected_holds_nothing_back() {
+    let source = "import draw, gc
+draw.frame()
+gc.collect()
+print('gone')
+while True:
+    pass
+";
+    let mut screen = Screen::new(source);
+    screen.until("gone");
+    let pause = Order::Pause(screen.id);
+    screen.owner.order(pause, &mut screen.clock);
+    screen.take(true);
+    assert!(screen.shown.is_some());
+    let resume = Order::Resume(screen.id);
+    screen.owner.order(resume, &mut screen.clock);
+    let did = screen.owner.turn(&mut screen.clock, None);
+    assert!(matches!(did, Did::Ran(_)));
+    screen.back();
+    screen.drop_process();
+    assert!(screen.kept.is_some());
+}
+
+/// `present` waits for the frame, and a second one right after a
+/// `KeyboardInterrupt` that cut the first short waits for the same frame.
+#[test]
+fn present_after_a_present_that_was_interrupted_waits_again() {
+    let source = "import draw
+f = draw.frame()
+print('has it')
+try:
+    f.present()
+    while True:
+        pass
+except KeyboardInterrupt:
+    f.present()
+    print('shown twice')
+while True:
+    pass
+";
+    let mut screen = Screen::new(source);
+    for _ in 0..200 {
+        screen.turn();
+        screen.take(true);
+        screen.give();
+    }
+    assert!(screen.shown.is_some(), "present waits for the panel");
+    screen.owner.runner(screen.id).unwrap().keyboard_interrupt();
+    for _ in 0..50 {
+        screen.turn();
+    }
+    assert_eq!(screen.written(), "has it\n");
+    screen.until("shown twice");
+    assert_eq!(screen.holders(), 1);
+    screen.drop_process();
+}
+
+/// The fuel of a slice that runs `call` on the frame, and on to the end.
+fn fuel_of(call: &str) -> u32 {
+    let source = std::format!(
+        "import draw\nf = draw.frame()\nlong = 'W' * 20000\nf.present()\n{call}\nprint('done')\n"
+    );
+    let mut screen = Screen::new(&source);
+    for _ in 0..2000 {
+        screen.turn();
+        screen.take(true);
+        screen.give();
+    }
+    screen.back();
+    screen.give();
+    let runner = screen.owner.runner(screen.id).unwrap();
+    runner.slice(1_000_000);
+    let spent = 1_000_000 - runner.fuel_left();
+    for _ in 0..50 {
+        screen.turn();
+    }
+    assert_eq!(screen.written(), "done\n", "{call}");
+    screen.drop_process();
+    spent
+}
+
+/// `text` is one step, so what it costs is bounded by the screen and not by
+/// the string or the numbers.
+#[test]
+fn text_costs_no_more_than_a_full_screen() {
+    let full = fuel_of("f.clear()");
+    let nothing = fuel_of("f.clear");
+    assert!(full - nothing >= 320 * 240 / 2 / 16, "{full} {nothing}");
+    for call in [
+        "f.text(long, 0, 0)",
+        "f.text(long, -800000, 0)",
+        "f.text(long, -800000, 0, 1, 1000)",
+        "f.text(long, 0, 0, 1, 2147483647)",
+        "f.text(long, -1073741824, -1073741824, 1, 2147483647)",
+        "f.text(long, 2147483647, 2147483647, 1, 2147483647)",
+        "f.text(long, -1073741824, 0)",
+    ] {
+        let spent = fuel_of(call);
+        assert!(spent <= full + 16, "{call}: {spent} {full}");
+    }
 }

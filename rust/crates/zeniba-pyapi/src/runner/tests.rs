@@ -1975,3 +1975,10 @@ fn a_program_that_ends_well_has_no_facts() {
     assert_eq!(one.end(), Turn::Finished(Ok(())));
     assert!(one.runner.facts().is_none());
 }
+
+/// A class of an exception can have no name.
+#[test]
+fn a_class_without_a_name_keeps_its_message_and_place() {
+    let source = "raise type('', (Exception,), {})('said')\n";
+    assert_eq!(facts(source), said("", "said", "app.py", 1));
+}

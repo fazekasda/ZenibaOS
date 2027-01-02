@@ -31,7 +31,7 @@ fn a_command_that_is_refused_is_answered() {
         carry_out(&mut ui, Command::Start(other)),
         Some(Event::StartRefused(refused)) if refused == other
     ));
-    let lend = Command::Lend(other, Frame::High(&mut frame));
+    let lend = Command::Lend(other, Frame::new(&mut frame));
     let Some(Event::Returned(back)) = carry_out(&mut ui, lend) else {
         panic!("the frame of another process stays here");
     };

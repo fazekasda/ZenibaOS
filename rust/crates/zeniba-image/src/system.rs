@@ -42,7 +42,7 @@ use zeniba_core::{
 use zeniba_py::{Files, Frame as PyFrame, Value};
 use zeniba_pyapi::MODULES;
 use zeniba_pyapi::app::{AppFiles, Found, Remote};
-use zeniba_pyapi::owner::{self, Did, Owner, Report, Shared, To};
+use zeniba_pyapi::owner::{self, Did, FrameOut, Owner, Report, Shared, To};
 use zeniba_pyapi::runner::{Platform, ProcessHost, Program, Runner};
 use zeniba_pyapi::whole::Whole;
 use zeniba_ui::{
@@ -342,10 +342,11 @@ const fn gate_of(slot: Slot) -> usize {
 // --- Between the tasks ---
 
 /// What the supervisor tells an owner.
-#[derive(Clone, Copy)]
 enum Message {
     Order(Order),
     Load(ProcessId, App, Region, Found),
+    /// The frame, for a process that draws.
+    Frame(ProcessId, Frame<'static>),
 }
 
 const FRONT: usize = 0;
@@ -360,6 +361,9 @@ pub const fn side(slot: Slot) -> usize {
 }
 static ORDERS: [Channel<CriticalSectionRawMutex, Message, 4>; 2] = [const { Channel::new() }; 2];
 static REPORTS: Channel<CriticalSectionRawMutex, Report, 4> = Channel::new();
+/// What the owner of the foreground says about the frame. The owner never waits
+/// for room here: it keeps what does not fit.
+static HANDED: Channel<CriticalSectionRawMutex, FrameOut, 2> = Channel::new();
 /// The slots whose processes something has happened for, and the signal of
 /// that to their owner.
 static WOKEN: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
@@ -435,6 +439,12 @@ async fn own(ipc: &'static Lock, memory: Memory, side: usize, party: Party) -> !
                         Err(cause) => Some(Report::Finished(process, Err(cause))),
                     }
                 }
+                Message::Frame(process, frame) => {
+                    if let Err(frame) = owner.give_frame(process, frame) {
+                        owner.frame_unsent(FrameOut::Free(frame));
+                    }
+                    None
+                }
             };
             if let Some(report) = report {
                 REPORTS.send(report).await;
@@ -451,6 +461,7 @@ async fn own(ipc: &'static Lock, memory: Memory, side: usize, party: Party) -> !
             }
         }
         let left = send_asks(&mut owner);
+        let kept = pass_frame(&mut owner);
         // The timers and requests of both sides, as either can be due. The other
         // owner may have seen to them already. One that the other core sets while
         // this one sleeps is not missed: its owner rests until it.
@@ -482,11 +493,20 @@ async fn own(ipc: &'static Lock, memory: Memory, side: usize, party: Party) -> !
             Did::Rest { until_us } => {
                 let beat = Instant::now() + BEAT;
                 let until = until_us.map_or(beat, |at| Instant::from_micros(at).min(beat));
-                let room = async {
+                let asks = async {
                     match left {
                         true => core::future::poll_fn(|cx| ASKS.poll_ready_to_send(cx)).await,
                         false => core::future::pending().await,
                     }
+                };
+                let handed = async {
+                    match kept {
+                        true => core::future::poll_fn(|cx| HANDED.poll_ready_to_send(cx)).await,
+                        false => core::future::pending().await,
+                    }
+                };
+                let room = async {
+                    select(asks, handed).await;
                 };
                 if let Either5::First(()) = select5(
                     orders.ready_to_receive(),
@@ -500,6 +520,18 @@ async fn own(ipc: &'static Lock, memory: Memory, side: usize, party: Party) -> !
             }
         }
     }
+}
+
+/// Tells the supervisor what is to be said about the frame. `true` when
+/// something is left for want of room.
+fn pass_frame(owner: &mut Owner<'static, Badge, 2>) -> bool {
+    while let Some(out) = owner.frame_out() {
+        if let Err(embassy_sync::channel::TrySendError::Full(out)) = HANDED.try_send(out) {
+            owner.frame_unsent(out);
+            return true;
+        }
+    }
+    false
 }
 
 /// Sends the file requests that the processes have made to the drive. `true`
@@ -668,6 +700,11 @@ struct System {
     last: Option<ProcessId>,
     /// The process in front that has not been lent the frame yet.
     unshown: Option<ProcessId>,
+    /// The process in front that has called `draw.frame`: the frame is its
+    /// own whenever the display does not need it.
+    draws: Option<ProcessId>,
+    /// The process that the display has stopped.
+    paused: Option<ProcessId>,
     /// What the folder of each app had, for its starts.
     found: [Option<Found>; TEST_APPS.len()],
 }
@@ -744,6 +781,8 @@ impl System {
                     }
                 }
                 Order::Drop(id) => {
+                    self.draws.take_if(|of| *of == id);
+                    self.paused.take_if(|of| *of == id);
                     if self.foreground == Some(id) {
                         self.screen.push(Command::End(id));
                         self.foreground = None;
@@ -819,7 +858,7 @@ impl System {
     fn lend(&mut self, id: ProcessId) {
         if let Some(mut frame) = self.frame.take() {
             if self.unshown.take_if(|unshown| *unshown == id).is_some() {
-                frame.clear();
+                frame.reset();
             }
             self.screen.push(Command::Lend(id, frame));
         }
@@ -833,6 +872,37 @@ impl System {
         {
             self.lend(id);
         }
+    }
+
+    /// Puts a frame that has come back where it is wanted: to the display for
+    /// the first picture of a new app or for a page, else to the process that
+    /// draws.
+    fn place(&mut self) {
+        self.lend_unshown();
+        let Some(id) = self.foreground else {
+            return;
+        };
+        if self.paused == Some(id) {
+            self.lend(id);
+        } else if self.draws == Some(id)
+            && let Some(frame) = self.frame.take()
+        {
+            self.front.push(Message::Frame(id, frame));
+        }
+    }
+
+    fn handed(&mut self, out: FrameOut) {
+        match out {
+            FrameOut::Want(id) => {
+                if self.foreground == Some(id) {
+                    self.draws = Some(id);
+                }
+            }
+            // The display hands it back if `id` is not in front any more.
+            FrameOut::Lend(id, frame) => self.screen.push(Command::Lend(id, frame)),
+            FrameOut::Free(frame) => self.frame = Some(frame),
+        }
+        self.place();
     }
 
     /// An input of the buttons. One for a process that is gone or no longer in
@@ -878,18 +948,23 @@ impl System {
             Event::Pause(id) => {
                 let orders = self.supervisor.pause(id).unwrap_or_default();
                 self.carry(orders);
-                // No process draws yet, so the frame is lent at once.
+                // One that does not have the frame lends nothing, so it goes
+                // from here at once. The owner takes it from one that has it.
+                self.paused = Some(id);
                 self.lend(id);
             }
             Event::Resume(id, frame) => {
                 self.frame = Some(frame);
+                self.paused = None;
+                // Before the order to go on, on the same queue.
+                self.place();
                 let orders = self.supervisor.resume(id, now()).unwrap_or_default();
                 self.carry(orders);
                 self.lend_unshown();
             }
             Event::Returned(frame) => {
                 self.frame = Some(frame);
-                self.lend_unshown();
+                self.place();
             }
             Event::Notified(source, result) => {
                 log!("notice of {:?}: {:?}", source, result);
@@ -961,6 +1036,8 @@ pub async fn supervisor(ipc: Option<&'static Lock>, frame: Option<Frame<'static>
         foreground: None,
         last: None,
         unshown: None,
+        draws: None,
+        paused: None,
         found: [None; TEST_APPS.len()],
     };
     let mut notice = Some(Instant::now() + NOTICE_AFTER);
@@ -994,7 +1071,8 @@ pub async fn supervisor(ipc: Option<&'static Lock>, frame: Option<Frame<'static>
             due,
             room(waits),
         );
-        match select(tasks, select(FOUND.receive(), NOTICES.receive())).await {
+        let others = select3(FOUND.receive(), NOTICES.receive(), HANDED.receive());
+        match select(tasks, others).await {
             Either::First(Either5::First(report)) => system.tell(report),
             Either::First(Either5::Second(event)) => system.event(event),
             Either::First(Either5::Third(input)) => system.input(input),
@@ -1005,10 +1083,11 @@ pub async fn supervisor(ipc: Option<&'static Lock>, frame: Option<Frame<'static>
                 }
             }
             Either::First(Either5::Fifth(())) => {}
-            Either::Second(Either::First(found)) => system.start(found),
-            Either::Second(Either::Second((source, notice, at))) => {
+            Either::Second(Either3::First(found)) => system.start(found),
+            Either::Second(Either3::Second((source, notice, at))) => {
                 system.screen.push(Command::Notify(source, notice, at));
             }
+            Either::Second(Either3::Third(out)) => system.handed(out),
         }
         // After every wake: reports that keep coming must not hold off a
         // deadline. Nothing else ends a process that an owner has stopped.

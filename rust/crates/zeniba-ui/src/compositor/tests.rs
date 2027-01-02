@@ -4,7 +4,7 @@ use std::boxed::Box;
 use std::vec::Vec;
 
 use zeniba_core::{Generations, Slot};
-use zeniba_draw::picture::{COLUMN_BYTES, HEIGHT, High, LOW_HEIGHT, LOW_WIDTH, Low, Row};
+use zeniba_draw::picture::{COLUMN_BYTES, HEIGHT, High, Row};
 
 use super::*;
 use crate::home_ends;
@@ -52,16 +52,19 @@ fn app_pixel(frame: u16, row: usize) -> u16 {
     ((frame % 127 + 1) << 8) | row as u16
 }
 
-fn paint_high(frame: &mut High, n: u16) {
-    for (y, row) in frame.iter_mut().enumerate() {
-        row.fill(app_pixel(n, y));
+/// Gives each row of the frame its colour, in either resolution.
+fn paint(frame: &mut Frame<'_>, n: u16) {
+    for y in 0..frame.height() {
+        frame.fill_rect(0, y as i32, frame.width() as u32, 1, app_pixel(n, y));
     }
 }
 
-fn paint_low(frame: &mut Low, n: u16) {
-    for (y, row) in frame.iter_mut().enumerate() {
-        row.fill(app_pixel(n, y));
-    }
+/// A frame of the resolution, painted with `n`.
+fn painted(memory: &mut High, low: bool, n: u16) -> Frame<'_> {
+    let mut frame = Frame::new(memory);
+    frame.set_low(low);
+    paint(&mut frame, n);
+    frame
 }
 
 /// What the panel shows in row `y` for the frame `(n, low)`.
@@ -159,25 +162,15 @@ fn a_notice_over_an_app_that_draws_is_one_strip_and_goes_again() {
         let mut strip = Box::new([[0; WIDTH]; STRIP]);
         let mut saved = Box::new([[0; WIDTH]; STRIP]);
         let mut high = Box::new([[0; WIDTH]; HEIGHT]);
-        let mut small = Box::new([[0; LOW_WIDTH]; LOW_HEIGHT]);
         let mut screen = Screen::new();
         let mut ui = Ui::new(&mut strip, Some(&mut saved));
         let id = id();
         ui.start(id).unwrap();
-        let frame = if low {
-            paint_low(&mut small, 1);
-            Frame::Low(&mut small)
-        } else {
-            paint_high(&mut high, 1);
-            Frame::High(&mut high)
-        };
+        let frame = painted(&mut high, low, 1);
         assert!(ui.lend(id, frame).is_ok());
         assert_eq!(send(&mut ui, &mut screen, AT), (0, HEIGHT));
         // The app draws again: its frame is not the compositor's.
-        match resume(&mut ui, AT) {
-            Frame::High(frame) => paint_high(frame, 2),
-            Frame::Low(frame) => paint_low(frame, 2),
-        }
+        paint(&mut resume(&mut ui, AT), 2);
         ui.notify(Source::System, TestNotice(0xa001), AT).unwrap();
         assert_eq!(send(&mut ui, &mut screen, AT), (0, STRIP));
         assert!(screen.all(0..STRIP, 0xa001));
@@ -200,9 +193,9 @@ fn a_frame_under_a_notice_and_a_page() {
     let mut ui = Ui::new(&mut strip, None);
     let id = id();
     ui.start(id).unwrap();
-    paint_high(&mut high, 1);
+    paint(&mut Frame::new(&mut high), 1);
     ui.notify(Source::System, TestNotice(0xa001), AT).unwrap();
-    assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
+    assert!(ui.lend(id, Frame::new(&mut high)).is_ok());
     assert_eq!(send(&mut ui, &mut screen, AT), (0, HEIGHT));
     assert!(screen.all(0..STRIP, 0xa001));
     assert_eq!(screen.row(STRIP), app_pixel(1, STRIP));
@@ -235,7 +228,7 @@ fn buttons_change_with_the_last_strip_and_go_by_their_time() {
     let mut ui = Ui::new(&mut strip, None);
     let id = id();
     ui.start(id).unwrap();
-    assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
+    assert!(ui.lend(id, Frame::new(&mut high)).is_ok());
     // Nothing of this process is on the panel yet.
     assert_eq!(ui.button(press(Button::B, AT)), None);
     assert_eq!(ui.button(release(Button::B, AT)), None);
@@ -288,7 +281,7 @@ fn pages_by_rank_and_the_end_of_a_process() {
     let id = id();
     ui.start(id).unwrap();
     assert!(ui.start(id).is_err());
-    assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
+    assert!(ui.lend(id, Frame::new(&mut high)).is_ok());
     assert!(ui.show_page(page(Rank::NotResponding)).is_ok());
     assert!(ui.show_page(page(Rank::NotResponding)).is_err());
     send(&mut ui, &mut screen, AT);
@@ -333,15 +326,15 @@ fn told(ui: &Ui<'_>, screen: &Screen) -> usize {
 fn the_screen_is_told_without_the_panel() {
     let mut strip = Box::new([[0; WIDTH]; STRIP]);
     let mut saved = Box::new([[0; WIDTH]; STRIP]);
-    let mut low = Box::new([[0; LOW_WIDTH]; LOW_HEIGHT]);
+    let mut low = Box::new([[0; WIDTH]; HEIGHT]);
     let mut screen = Screen::new();
     let mut ui = Ui::new(&mut strip, Some(&mut saved));
     assert_eq!(told(&ui, &screen), 0);
     let id = id();
     ui.start(id).unwrap();
-    paint_low(&mut low, 1);
+    let frame = painted(&mut low, true, 1);
     ui.notify(Source::System, TestNotice(0xa001), AT).unwrap();
-    assert!(ui.lend(id, Frame::Low(&mut low)).is_ok());
+    assert!(ui.lend(id, frame).is_ok());
     send(&mut ui, &mut screen, AT);
     assert_eq!(told(&ui, &screen), HEIGHT);
     resume(&mut ui, AT);
@@ -371,7 +364,7 @@ fn stop_keeps_the_page_until_the_end() {
     assert!(ui.show_page(page(Rank::NotResponding)).is_err());
     let id = id();
     ui.start(id).unwrap();
-    assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
+    assert!(ui.lend(id, Frame::new(&mut high)).is_ok());
     assert!(ui.show_page(page(Rank::NotResponding)).is_ok());
     for _ in 0..STRIPS {
         send(&mut ui, &mut screen, AT);
@@ -400,7 +393,7 @@ fn a_process_that_starts_under_a_page_leaves_it_answerable() {
     let id = id();
     ui.start(id).unwrap();
     assert!(matches!(ui.next(AT), Some(Order::Pause(_))));
-    assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
+    assert!(ui.lend(id, Frame::new(&mut high)).is_ok());
     assert!(ui.next(AT).is_none());
     assert_eq!(
         ui.button(press(Button::A, AT)),
@@ -428,7 +421,7 @@ fn a_late_press_does_not_reach_the_next_process() {
     let first = ids.issue(Slot::Foreground);
     let second = ids.issue(Slot::Foreground);
     ui.start(first).unwrap();
-    assert!(ui.lend(first, Frame::High(&mut high)).is_ok());
+    assert!(ui.lend(first, Frame::new(&mut high)).is_ok());
     send(&mut ui, &mut screen, AT);
     let frame = ui.end(first).unwrap();
     ui.start(second).unwrap();
@@ -483,8 +476,8 @@ fn an_ended_app_leaves_its_picture() {
     let mut ui = Ui::new(&mut strip, Some(&mut saved));
     let id = id();
     ui.start(id).unwrap();
-    paint_high(&mut high, 1);
-    assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
+    paint(&mut Frame::new(&mut high), 1);
+    assert!(ui.lend(id, Frame::new(&mut high)).is_ok());
     send(&mut ui, &mut screen, AT);
     assert!(ui.end(id).is_some());
     assert!(ui.next(AT).is_none());
@@ -580,7 +573,7 @@ struct World<'m> {
     process: Option<ProcessId>,
     /// The memory that is not lent.
     high: Option<&'m mut High>,
-    low: Option<&'m mut Low>,
+    low: Option<&'m mut High>,
     pause_asked: bool,
     frames: u16,
     /// The frame that was lent last.
@@ -596,9 +589,12 @@ struct World<'m> {
 
 impl<'m> World<'m> {
     fn put_back(&mut self, frame: Frame<'m>) {
-        match frame {
-            Frame::High(frame) => self.high = Some(frame),
-            Frame::Low(frame) => self.low = Some(frame),
+        let low = frame.is_low();
+        let memory = Some(frame.into_memory());
+        if low {
+            self.low = memory;
+        } else {
+            self.high = memory;
         }
     }
 
@@ -610,19 +606,11 @@ impl<'m> World<'m> {
         }
         let low = random.below(2) == 0;
         self.frames = self.frames.wrapping_add(1);
-        let frame = if low {
-            let Some(memory) = self.low.take() else {
-                return;
-            };
-            paint_low(memory, self.frames);
-            Frame::Low(memory)
-        } else {
-            let Some(memory) = self.high.take() else {
-                return;
-            };
-            paint_high(memory, self.frames);
-            Frame::High(memory)
+        let memory = if low { &mut self.low } else { &mut self.high };
+        let Some(memory) = memory.take() else {
+            return;
         };
+        let frame = painted(memory, low, self.frames);
         self.lent = (self.frames, low);
         self.pause_asked = false;
         assert!(ui.lend(id, frame).is_ok());
@@ -745,7 +733,7 @@ fn any_order_of_events() {
         let mut strip = Box::new([[0; WIDTH]; STRIP]);
         let mut saved = Box::new([[0; WIDTH]; STRIP]);
         let mut high = Box::new([[0; WIDTH]; HEIGHT]);
-        let mut low = Box::new([[0; LOW_WIDTH]; LOW_HEIGHT]);
+        let mut low = Box::new([[0; WIDTH]; HEIGHT]);
         let mut random = Random(seed * 0x9e37_79b9);
         let mut world = World {
             screen: Screen::new(),
@@ -858,7 +846,7 @@ fn an_input_names_who_was_in_front_at_its_press() {
     let first = ids.issue(Slot::Foreground);
     let second = ids.issue(Slot::Foreground);
     ui.start(first).unwrap();
-    assert!(ui.lend(first, Frame::High(&mut high)).is_ok());
+    assert!(ui.lend(first, Frame::new(&mut high)).is_ok());
     send(&mut ui, &mut screen, AT);
     assert_eq!(
         ui.button(press(Button::A, AT)),
@@ -886,7 +874,7 @@ fn an_answer_names_its_page_and_home_does_not_answer_a_stuck_process() {
     let mut ui = Ui::new(&mut strip, None);
     let id = id();
     ui.start(id).unwrap();
-    assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
+    assert!(ui.lend(id, Frame::new(&mut high)).is_ok());
     assert!(ui.show_tagged(page(Rank::NotResponding), 41).is_ok());
     for _ in 0..STRIPS {
         send(&mut ui, &mut screen, AT);
@@ -975,7 +963,7 @@ fn home_at_an_error_page_never_names_the_process_that_replaces_it() {
     );
     let new = id();
     ui.start(new).unwrap();
-    assert!(ui.lend(new, Frame::High(&mut high)).is_ok());
+    assert!(ui.lend(new, Frame::new(&mut high)).is_ok());
     // The page is still on the panel while the first frame is under way.
     let later = Micros(AT.0 + 10);
     assert!(matches!(ui.next(later), Some(Order::Send(_))));
@@ -1069,9 +1057,9 @@ fn an_input_never_reaches_what_was_not_seen_at_its_press() {
                 }
                 1 => {
                     if let Some(old) = fg.take()
-                        && let Some(Frame::High(frame)) = ui.end(old)
+                        && let Some(frame) = ui.end(old)
                     {
-                        held = Some(frame);
+                        held = Some(frame.into_memory());
                     }
                 }
                 2 => {
@@ -1080,8 +1068,8 @@ fn an_input_never_reaches_what_was_not_seen_at_its_press() {
                     {
                         let colour = APP + processes.len() as u16;
                         frame.iter_mut().for_each(|row| row.fill(colour));
-                        if let Err(Frame::High(frame)) = ui.lend(id, Frame::High(frame)) {
-                            held = Some(frame);
+                        if let Err(frame) = ui.lend(id, Frame::new(frame)) {
+                            held = Some(frame.into_memory());
                         }
                     }
                 }
@@ -1117,8 +1105,8 @@ fn an_input_never_reaches_what_was_not_seen_at_its_press() {
                             if home_ends(process, fg, last) {
                                 assert!(process.is_some(), "seed {seed}");
                                 if let Some(old) = fg.take_if(|fg| Some(*fg) == process) {
-                                    if let Some(Frame::High(frame)) = ui.end(old) {
-                                        held = Some(frame);
+                                    if let Some(frame) = ui.end(old) {
+                                        held = Some(frame.into_memory());
                                     }
                                 } else {
                                     ui.withdraw(Rank::Fault);
@@ -1181,7 +1169,7 @@ fn an_input_never_reaches_what_was_not_seen_at_its_press() {
                             }
                         }
                     }
-                    Some(Order::Resume(_, Frame::High(frame))) => held = Some(frame),
+                    Some(Order::Resume(_, frame)) => held = Some(frame.into_memory()),
                     _ => {}
                 },
             }

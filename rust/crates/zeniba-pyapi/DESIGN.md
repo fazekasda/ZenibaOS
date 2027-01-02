@@ -137,7 +137,7 @@ What the next tasks use:
 
 - **Executors and jobs (RS80).** `Runner::slice` is what an executor runs, and `Turn::Waits` lets it sleep until the next deadline of `Ipc` or a result. A slice that says `Ran(Alive)` only because of a sleep without a timer uses almost no fuel, so the executor pauses about 1 ms between such slices. The system is a `Platform`. Jobs of the hardware are cancelled on `Drop`.
 - **Loading from the drive (RS32).** `Program::File` names a file that `Platform::files` gives, and the VM reads it in pieces while the process loads. `Turn::Waits` before `Loaded` says that the drive has not answered yet. `Program::Source` and `Program::Image` copy their bytes in `Runner::new`, in one step, so they are for what is short or already in memory. The runner ends a load whose file does not come ("Apps"). A program of a file has the folder of that file as its `sys.path`. A program of a source or an image has an empty one, so its `import` finds only the built-in modules, also for a name that the program has put into `sys.modules`.
-- **Modules `zeniba` and `ipc` (RS33).** They reach `ProcessState` through `Host::module_state`. `new_operation` numbers what they wait for, `on_exit` holds the number of that function and `alive` is set by `present` and by taking an event. `Runner::call`, `deliver` and `release` are their way in. A module takes the marks of its own timers with `Timers::take`, by the ids that it keeps, and nothing calls `take_fired` for a Python process, which would take the marks of sleeps. `deliver` answers `false` when nothing waits, and the caller then releases what the result refers to. What was delivered and never fetched belongs to the process in `Ipc`, and goes at `dropped`. A module whose result holds more than that has to decide when it goes earlier.
+- **Modules `zeniba`, `ipc` and `draw` (RS33).** They reach `ProcessState` through `Host::module_state`. `new_operation` numbers what they wait for, `on_exit` holds the number of that function and `alive` is set by `present` and by taking an event. `Runner::call`, `deliver` and `release` are their way in. A module takes the marks of its own timers with `Timers::take`, by the ids that it keeps, and nothing calls `take_fired` for a Python process, which would take the marks of sleeps. `deliver` answers `false` when nothing waits, and the caller then releases what the result refers to. What was delivered and never fetched belongs to the process in `Ipc`, and goes at `dropped`. A module whose result holds more than that has to decide when it goes earlier.
 - **Leases (RS38).** A lease belongs to the process id, `Runner::id`, and ends with `Drop`.
 
 ## The module `zeniba`
@@ -188,6 +188,38 @@ The runner reads the number from the handle that the waiting frame keeps (`Vm::w
 - **One walk** looks at 1,024 entries of dictionaries at most, deleted ones included, as it is one step, and refuses with `ValueError` what has more. The 1,024 are those of the whole value: every dictionary in it uses them, one that is there twice uses its own twice. Deleted entries keep their places until the dictionary grows, so one with few keys can meet the limit. `dict(d)` or `d.copy()` makes one without the old places.
 - **Turns.** Buttons take turns with the rest, where the tick and the watched objects go round, so one busy client hides none of them.
 - **Wake-ups.** What a call does for another process goes to `Platform::wake`, and the wake set of `close_all` is the owner's to pass on.
+
+## The module `draw`
+
+`draw` is the module. The screen is one buffer, `zeniba_draw::frame::Frame`, in SRAM, and one holds it at a time. A program writes its pixels into it directly, with no lock and no copy.
+
+**Who holds the frame.**
+
+| Holder | How it got there | Where it goes |
+| --- | --- | --- |
+| The supervisor | Free, or back from the display | To the display for the first picture of a new app or under a page. Else to the process that draws |
+| The queue of orders | The supervisor, before the `Resume` of the process | The owner gives it to the process. Without one it says `Free` |
+| The process, in `ProcessState` | It called `draw.frame` | `present`, `Order::Pause` or `Order::Drop` |
+| The owner of the foreground | It took it from a process and the supervisor's queue is full | When there is room. The owner never waits for it |
+| The compositor | `Lend` | Back with `Resume` or `Returned` |
+
+**Orders.** The owner says `Want` once when a program waits in `draw.frame` or `present` has given the frame away, `Lend` with a frame to show and `Free` with that of a process that has ended. The supervisor remembers which process draws, and gives it the frame only while it is in front and not paused. The display returns a frame that is lent for a process that is no longer in front, so the supervisor's `Command::End` and `Start` can cross the owner's `Lend` in either order.
+
+| In the process | What the program sees |
+| --- | --- |
+| `draw.frame()` or `present` | It waits until the frame is its own |
+| `Order::Pause` while it holds the frame | The owner takes the frame between two slices. The program gets no turn until it is back |
+| `Order::Resume` | Nothing. The frame comes first, in the same queue |
+| `Order::Exit` while the frame is away | `on_exit` runs. A call that draws raises `OSError(EPERM)`, errno 1 |
+| `Order::Drop` | The owner takes the frame before the runner goes. `Owner::release` is the one way a runner leaves |
+
+**No turn without the frame.** While a program has a `Frame` object and the frame is away, it gets no turn, except when it ends. So `clear`, `fill_rect` and `text` never wait, and only `draw.frame` and `present` do. A program that has no turn for this reason reports no slices, so it does not count as not responding, and HOME and Stop end it at once. Messages and timers keep their own rules meanwhile: a request can time out, and a press is kept or dropped as a full queue says. A `Frame` that has been closed or collected holds nothing back.
+
+**Under a page** the display asks for `Pause` only when it does not hold the frame. When it does, as with the first picture of an app that has not called `draw.frame` yet, the program is not stopped and runs behind the page until its first call that needs the frame. The plan has it paused under a page.
+
+**A second `draw.frame`** gives the same screen. With the same `low` it leaves the picture as it is, with the other one it changes the resolution and clears to black.
+
+**Still in one step**, and not measured on a badge: `clear` and `fill_rect`, which write the screen once at most, and `text`, which draws at most 256 bytes, cut at a character, and only what is on the screen. Each is charged for what it may write.
 
 ## Apps
 
@@ -256,7 +288,7 @@ Each task that runs processes has one `owner::Owner`: on core 0 one for the fore
 - **Pause.** A paused process gets no turn. One that writes its traceback or runs `on_exit` does. A pause asked for while a program loads is sent after `Loaded`, so the program may run until it arrives: while `Loaded` waits in its queue, then `Pause` in its own, and to the end of the slice under way. Both queues are read between slices, and that time has to stay within the 100 ms that the plan gives each pause.
 - **Exit.** The order carries the time at which the supervisor gives up. An owner that gets it then or later starts no `on_exit`. A process that it was asked to end gets no turn from that time on, whether `on_exit` has started or not, and rests until the `Drop`. The time is looked at when a turn is chosen, so one slice that was already chosen may finish after the 500 ms of `on_exit`.
 - **Over.** A process whose owner has said `Exited` gets no turn again, whatever wakes it. Only `Drop` is to come.
-- **Drop.** The runner goes with all it holds. Handles, the frame, leases and transfers are given back before the task sends `Dropped` on.
+- **Drop.** The runner goes with all it holds. The frame is taken out first and comes from `frame_out`. Handles, leases and transfers are given back before the task sends `Dropped` on.
 - **Deadlines.** An owner rests until a deadline that its own task sees to. With one of another task, such as the supervisor's, its core would spin until that task has dealt with it.
 - **A sleep without a timer.** Its slices only look at the clock. The owner waits 1 ms between two of them, else the core is busy for the whole sleep.
 - **Reports of slices.** Only the foreground process sends them, one for each slice. Each carries the time of its slice, so the 5 s of "not responding" are counted between slices, however long a report waits.

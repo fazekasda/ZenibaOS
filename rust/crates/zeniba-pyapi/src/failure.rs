@@ -13,15 +13,12 @@ use zeniba_py::ReportPart;
 pub struct Start<const N: usize> {
     bytes: [u8; N],
     len: usize,
-    /// Bytes have been left out.
-    full: bool,
 }
 
 impl<const N: usize> Start<N> {
     const EMPTY: Self = Self {
         bytes: [0; N],
         len: 0,
-        full: false,
     };
 
     fn push(&mut self, bytes: &[u8]) {
@@ -31,7 +28,6 @@ impl<const N: usize> Start<N> {
             to.copy_from_slice(from);
         }
         self.len += taken;
-        self.full |= taken < bytes.len();
     }
 
     /// Up to the last whole character.
@@ -59,6 +55,8 @@ pub struct Failure {
     /// 0 without a line.
     pub line: u32,
     part: ReportPart,
+    /// A class has been said, whatever its name.
+    said: bool,
 }
 
 impl Failure {
@@ -68,6 +66,7 @@ impl Failure {
         file: Start::EMPTY,
         line: 0,
         part: ReportPart::Other,
+        said: false,
     };
 
     pub(crate) fn begin(&mut self, part: ReportPart) {
@@ -76,7 +75,12 @@ impl Failure {
             self.file = Start::EMPTY;
             self.line = 0;
         }
+        self.said |= part == ReportPart::Class;
         self.part = part;
+    }
+
+    pub(crate) fn said(&self) -> bool {
+        self.said
     }
 
     pub(crate) fn push(&mut self, bytes: &[u8]) {

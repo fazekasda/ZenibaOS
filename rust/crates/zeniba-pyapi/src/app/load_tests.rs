@@ -483,6 +483,9 @@ fn a_drive_that_never_answers_ends_the_probe_and_the_load() {
     assert_eq!(running.slice_at(200 + DRIVE_MS), Turn::Waits);
     assert!(running.written().contains("did not answer"));
     assert!(!running.runner.error_text().is_empty());
+    let facts = running.runner.facts().unwrap();
+    assert_eq!(facts.class.as_str(), "OSError");
+    assert_eq!(facts.message.as_str(), "the drive did not answer");
     running.fail(Cause::Broken);
 }
 

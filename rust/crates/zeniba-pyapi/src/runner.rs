@@ -12,6 +12,7 @@ use core::num::NonZeroU64;
 
 use zeniba_core::supervisor::{Cause, Slice};
 use zeniba_core::{Ipc, ProcessId, Slot, Time, TimerId, WakeSet};
+use zeniba_draw::frame::Frame as Pixels;
 use zeniba_py::compile::parser::Input;
 use zeniba_py::handle::PyClass;
 use zeniba_py::module::ModuleList;
@@ -19,6 +20,7 @@ use zeniba_py::{Clock, Error, Fault, Files, Frame, Host, ReportPart, Status, Val
 
 use crate::app::DriveWait;
 use crate::badge::zeniba::Events;
+use crate::draw::draw::Frame as Drawn;
 use crate::failure::Failure;
 use crate::peers::{Outcome, abandon};
 use crate::process::{ProcessState, Short, WAITS, Wait, cancel};
@@ -156,6 +158,7 @@ impl<P: Platform> Host for ProcessHost<P> {
         match kind {
             // The runner sees that its number has become 0.
             <Events as PyClass>::KIND => {}
+            <Drawn as PyClass>::KIND => self.state.screen.close(),
             <Service as PyClass>::KIND
             | <CallHandle as PyClass>::KIND
             | <Subscription as PyClass>::KIND => self.state.close_peer(number),
@@ -365,7 +368,7 @@ impl<'m, P: Platform> Runner<'m, P> {
     /// The facts of the failure, `None` without one.
     pub fn facts(&mut self) -> Option<&Failure> {
         let failure = &self.host()?.failure;
-        (!failure.class.as_str().is_empty()).then_some(failure)
+        failure.said().then_some(failure)
     }
 
     /// The end of the traceback of the failure, for the error page and the
@@ -583,6 +586,11 @@ impl<'m, P: Platform> Runner<'m, P> {
             host.error_from = 0;
             host.error_len = 0;
             host.error_cut = false;
+            host.failure = Failure::EMPTY;
+            host.failure.begin(ReportPart::Class);
+            host.failure.push(b"OSError");
+            host.failure.begin(ReportPart::Message);
+            host.failure.push(b"the drive did not answer");
             host.keep_error(NO_ANSWER);
             host.platform.write(NO_ANSWER);
         }
@@ -705,7 +713,15 @@ impl<'m, P: Platform> Runner<'m, P> {
         host.state.waits = waited;
         let mut over = [None; WAITS];
         // A notice goes out without the lock of `Ipc`.
+        let screen = &host.state.screen;
+        let has_frame = screen.frame.is_some() && !screen.present;
         for (wait, over) in host.state.waits.iter_mut().zip(&mut over) {
+            if let Some(Wait::Frame { operation }) = wait
+                && has_frame
+            {
+                *over = Some((*operation, Value::NONE));
+                *wait = None;
+            }
             if let Some(Wait::Notify {
                 operation,
                 title,
@@ -726,7 +742,7 @@ impl<'m, P: Platform> Runner<'m, P> {
                 match wait {
                     Wait::Next { timer, .. } => cancel(ipc, timer.map(|(timer, _)| timer)),
                     Wait::Ipc { ask, timer, .. } => abandon(ipc, id, &ask, timer),
-                    Wait::Notify { .. } => {}
+                    Wait::Notify { .. } | Wait::Frame { .. } => {}
                 }
             }
             wake = wake.union(state.peers.tidy(ipc, id));
@@ -768,7 +784,7 @@ impl<'m, P: Platform> Runner<'m, P> {
                             }
                         })
                     }
-                    Wait::Next { .. } | Wait::Notify { .. } => None,
+                    Wait::Next { .. } | Wait::Notify { .. } | Wait::Frame { .. } => None,
                 };
                 if let Some(entry) = state.waits.get_mut(at) {
                     *over = outcome.map(|outcome| (wait.operation(), outcome));
@@ -832,6 +848,58 @@ impl<'m, P: Platform> Runner<'m, P> {
                     let _ = ipc.timers.cancel(timer);
                 }
             });
+        }
+    }
+
+    /// Whether the program has a `Frame` and the frame is away.
+    pub(crate) fn held_back(&mut self) -> bool {
+        self.host().is_some_and(|host| host.state.screen.away())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fuel_left(&self) -> u32 {
+        self.vm.fuel_left()
+    }
+
+    /// What Ctrl-C of the REPL does to a program.
+    #[cfg(test)]
+    pub(crate) fn keyboard_interrupt(&mut self) {
+        let _ = self.vm.raise(object::KEYBOARD_INTERRUPT);
+    }
+
+    /// The frame has come to the program.
+    pub fn give_frame(&mut self, frame: Pixels<'static>) {
+        if let Some(host) = self.host() {
+            host.state.screen.frame = Some(frame);
+        }
+    }
+
+    /// Takes the frame from the program, which runs no slice meanwhile.
+    pub fn take_frame(&mut self) -> Option<Pixels<'static>> {
+        let screen = &mut self.host()?.state.screen;
+        screen.present = false;
+        screen.frame.take()
+    }
+
+    /// The frame that the program has shown with `present`.
+    pub fn presented(&mut self) -> Option<Pixels<'static>> {
+        let shows = self.host().is_some_and(|host| host.state.screen.present);
+        if shows { self.take_frame() } else { None }
+    }
+
+    /// Whether `draw.frame` has been called and nobody asked for the frame
+    /// since. The caller then does.
+    pub fn wants_frame(&mut self) -> bool {
+        self.host().is_some_and(|host| {
+            let screen = &mut host.state.screen;
+            core::mem::take(&mut screen.wanted) && screen.frame.is_none()
+        })
+    }
+
+    /// [`Self::wants_frame`] could not be passed on.
+    pub fn still_wants_frame(&mut self) {
+        if let Some(host) = self.host() {
+            host.state.screen.wanted = true;
         }
     }
 
