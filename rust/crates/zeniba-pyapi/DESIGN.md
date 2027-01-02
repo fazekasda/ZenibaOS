@@ -232,13 +232,15 @@ The runner reads the number from the handle that the waiting frame keeps (`Vm::w
 | `buffer(size)` | Takes up to 256 pages of the pool, clears nothing |
 | `write` | 512 bytes at most |
 | `seal`, `grant`, `size`, `len`, an item, a slice | The same for every size |
-| `close`, a collection | Gives back up to 256 pages |
-| The process ends | `close_all` of `zeniba-core` gives back all its pages, up to 512, in one step of the runner. Not measured on the badge |
+| `close`, a collection | Gives back the pages, in a time that is the same for every size |
+| The process ends | `close_all` of `zeniba-core`, one step of the system task. It grows with the handles and not with the pages: see below |
 | `bytes(view)`, `bytearray(view)`, `extend`, `+=`, a store to a slice | Stepped by the VM. Each read of 512 bytes goes through the lock of `Ipc` |
 | Iteration, `sum`, `list` | One item in a step |
 | `==`, `str`, `decode`, `write` of a view, `97 in view` | `NotImplementedError`, nothing is read |
 | `b'ab' in view` | `False`, by iteration |
 | `hash`, `+` | `TypeError` |
+
+**The end of a process.** `Pool::free` links a whole block back at once, so the pages cost nothing by themselves. At most 64 buffer handles end with one process, and for each `close_all` looks through the table of 64 handles twice: some 8,000 looks. At an estimated 10 to 20 cycles a look and 250 MHz this is 0.3 to 0.6 ms for the buffers at the very worst, and a program with a few buffers stays far below 0.1 ms. It is not measured. The lock of `Ipc` is a critical section: meanwhile the core of the system task takes no interrupt, and the other core waits at its next critical section.
 
 ## Apps
 
