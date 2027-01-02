@@ -1594,3 +1594,58 @@ fn a_view_of_the_largest_buffer_is_read_in_pieces() {
         "262144\n262144 0 262143\n0\n3000\nno room\n"
     );
 }
+
+/// A grant that is never taken is freed: closed unsent, in a request that ran
+/// out of time, and with a server that ends before it takes the message.
+#[test]
+fn a_grant_that_nobody_takes_is_freed() {
+    let server = "import ipc, time\ns = ipc.serve('deaf')\ntime.sleep_ms(1000000)\n";
+    let client = "import ipc, time\ntime.sleep_ms(1000)\nfor i in range(24):\n    \
+                  with ipc.buffer(100000) as buf:\n        buf.seal()\n        \
+                  offer = buf.grant('deaf')\n        if i % 2:\n            \
+                  offer.close()\n        else:\n            try:\n                \
+                  ipc.request('deaf', offer, timeout_ms=5)\n            \
+                  except ipc.Timeout:\n                pass\n            \
+                  except ipc.Busy:\n                offer.close()\nprint('all')\n";
+    let mut system = System::new(&[server, client]);
+    let server = system.start(Place::Background, 0);
+    let client = system.start(Place::Foreground, 1);
+    system.turns(100_000);
+    assert_eq!(system.output(client), "all\n");
+    assert_eq!(system.output(server), "");
+}
+
+/// One message with offers of both kinds, each of which becomes the object of
+/// its kind. A grant outlives the sender's own buffer, and a sender that ends.
+#[test]
+fn a_message_takes_streams_and_buffers_together() {
+    let server = "import ipc\ns = ipc.serve('x')\nvalue, call = s.recv()\n\
+                  buf = ipc.buffer(4)\nbuf.write(b'data')\nbuf.seal()\n\
+                  mine, theirs = ipc.stream(call, 'w')\ngrant = buf.grant(call)\n\
+                  buf.close()\ncall.reply([theirs, grant, 1])\nmine.write(b'flow')\n";
+    let client = "import ipc, time\ntime.sleep_ms(1000)\n\
+                  stream, buf, n = ipc.request('x', 1)\ntime.sleep_ms(1000)\n\
+                  print(bytes(buf.view()), buf.size, n)\nprint(stream.read())\n";
+    let mut system = System::new(&[server, client]);
+    let server = system.start(Place::Background, 0);
+    let client = system.start(Place::Foreground, 1);
+    system.turns(20_000);
+    assert_eq!(system.output(server), "");
+    assert_eq!(system.output(client), "b'data' 4 1\nb'flow'\n");
+}
+
+/// A program with 16 buffers cannot take a seventeenth. The grant is given up.
+#[test]
+fn a_grant_for_a_program_without_room_is_refused() {
+    let server = "import ipc\ns = ipc.serve('x')\nheld = [ipc.buffer(1) for i in range(16)]\n\
+                  try:\n    s.recv()\nexcept OSError as error:\n    print(error.errno)\n";
+    let client = "import ipc, time\ntime.sleep_ms(1000)\nbuf = ipc.buffer(100)\nbuf.seal()\n\
+                  try:\n    ipc.request('x', buf.grant('x'))\nexcept OSError as error:\n    \
+                  print(error.errno)\n";
+    let mut system = System::new(&[server, client]);
+    let server = system.start(Place::Background, 0);
+    let client = system.start(Place::Foreground, 1);
+    system.turns(20_000);
+    assert_eq!(system.output(server), "105\n");
+    assert_eq!(system.output(client), "104\n");
+}
