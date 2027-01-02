@@ -31,6 +31,11 @@ timers = []
 # An app in each place, loaded from the drive, for the check in `rust/boot-check`
 # only.
 test-app = []
+# The apps of `rust/apps` and the times of milestone M1, for
+# `rust/boot-check m1` only.
+m1 = []
+# With it a fixed job on core 1, for the same check.
+m1-job = ["m1"]
 
 [[bin]]
 name = "zeniba-image"

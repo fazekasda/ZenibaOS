@@ -1,9 +1,9 @@
-20 press a
-30 press a
-40 release a
-50 release b
-60 press up
-70 release up
-200 press down
-210 release down
-220 home
+50 press a
+60 press a
+70 release a
+80 release b
+90 press up
+100 release up
+230 press down
+240 release down
+250 home

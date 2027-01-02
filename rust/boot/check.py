@@ -319,22 +319,30 @@ def main():
         return run(a, host)
 
 
-def app_flash(uf2, path, layout, host):
-    """A new flash file whose drive holds the app of [`APP`]."""
+def app_flash(uf2, path, layout, host, apps=None):
+    """A new flash file whose drive holds `apps`: for each folder under
+    `rust-apps/` its files and their text. Without `apps`, that of [`APP`]."""
     mkflash.build(uf2, path, layout=layout)
     offset = mkflash.read_layout(layout)[1]["ZF_PUBLIC_OFFSET"]
     drive = "%s@@%d" % (path, offset)
-    source = os.path.join(host, "app")
-    os.mkdir(source)
-    files = []
-    for name, text in APP.items():
-        files.append(os.path.join(source, name))
-        with open(files[-1], "x") as f:
-            f.write(text)
+    source = tempfile.mkdtemp(prefix="app-", dir=host)
     env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": source, "MTOOLS_SKIP_CHECK": "1"}
-    folder = "::rust-apps/boot-check"
-    for command in (["mmd", "-i", drive, "::rust-apps", folder], ["mcopy", "-i", drive, *files, folder + "/"]):
+
+    def mtools(*command):
         subprocess.run(command, env=env, check=True, stdin=subprocess.DEVNULL, timeout=30)
+
+    mtools("mmd", "-i", drive, "::rust-apps")
+    for app, texts in (apps or {"boot-check": APP}).items():
+        here = os.path.join(source, app)
+        os.mkdir(here)
+        files = []
+        for name, text in texts.items():
+            files.append(os.path.join(here, name))
+            with open(files[-1], "x") as f:
+                f.write(text)
+        folder = "::rust-apps/" + app
+        mtools("mmd", "-i", drive, folder)
+        mtools("mcopy", "-i", drive, *files, folder + "/")
 
 
 def run(a, host):
