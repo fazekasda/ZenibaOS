@@ -83,6 +83,9 @@ async fn main(spawner: Spawner) {
     // From here the feeder runs. PSRAM, USB, core 1 and the panel together take
     // well under the first limit of a party.
     watchdog::watch();
+    // The display starts after both volumes are mounted, and a first format is
+    // slow. Until then the party of the shell covers core 0.
+    watchdog::pause(Party::Screen);
     // Before core 1 starts, see `psram::init`.
     let memory = psram::init(p.QMI_CS1, p.PIN_8, &p.CORE1);
     let crash = fault::take(&p.CORE1);

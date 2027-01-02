@@ -1012,17 +1012,23 @@ fn number(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         frame.set_slot(AT, small(end)?)?;
         return Ok(Step::More(ATTACH));
     }
-    let number = all.get(at..end).ok_or(Fault::Corrupt)?;
-    let mut piece = [0; MAX_NUMBER];
-    piece
-        .get_mut(..len)
-        .ok_or(Fault::Corrupt)?
-        .copy_from_slice(number);
     let mut cx = frame.context();
     // Read and written twice.
     cx.charge(len);
-    let number = piece.get(..len).ok_or(Fault::Corrupt)?;
-    let copy = alloc_text(cx.heap, Kind::Str, number)?;
+    let copy = cx.heap.alloc_bytes_uninit(Kind::Str, len)?;
+    // In pieces, as a buffer for the longest number is 4 KB of stack.
+    let mut piece = [0; 64];
+    let mut done = 0;
+    while done < len {
+        let size = piece.len().min(len - done);
+        let to = piece.get_mut(..size).ok_or(Fault::Corrupt)?;
+        let all = input(frame, source)?;
+        to.copy_from_slice(all.get(at + done..at + done + size).ok_or(Fault::Corrupt)?);
+        let text = frame.context().heap.bytes_mut(copy)?;
+        let into = text.get_mut(done..done + size).ok_or(Fault::Corrupt)?;
+        into.copy_from_slice(piece.get(..size).ok_or(Fault::Corrupt)?);
+        done += size;
+    }
     frame.set_slot(
         CALLED,
         if float {

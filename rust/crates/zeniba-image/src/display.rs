@@ -56,6 +56,7 @@ fn offer(input: Input) {
 /// change can stretch it by 400 ms. So a command waits no longer than that, and
 /// the loop beats far inside the limit of its party.
 pub async fn run(mut panel: Panel, mut buttons: Buttons, ui: &'static mut SystemUi<'static>) -> ! {
+    watchdog::resume(Party::Screen);
     loop {
         watchdog::beat(Party::Screen);
         // Commands first, so that what was said before the first send counts
