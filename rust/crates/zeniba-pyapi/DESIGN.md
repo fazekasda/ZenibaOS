@@ -101,13 +101,13 @@ pub mod example {
 
 ## A process
 
-`runner::Runner` owns the VM of one process and says what each slice showed. The owner of the runners holds the supervisor of `zeniba-core` and carries out its orders.
+`runner::Runner` owns the VM of one process and says what each slice showed. An owner (`owner::Owner`, see "Owners") has the runners and carries out the orders of the supervisor of `zeniba-core`, which is in a task of its own.
 
 | Order | Owner |
 |---|---|
 | `Load` | A new arena, stack, frames and `ProcessHost`, then `Runner::new`. An error goes to `finished`. |
 | `Pause`, `Resume` | Calls `slice` or does not. |
-| `Exit` | `Runner::exit`. After `false` it says `exited`, else it slices until `Turn::Exited`. |
+| `Exit` | `Runner::exit`, before the time of the order. After `false`, or at that time or later, it says `exited`, else it slices until `Turn::Exited`. |
 | `Drop` | Drops the runner, then says `dropped`. |
 
 | Turn | Supervisor |
@@ -121,7 +121,7 @@ pub mod example {
 
 `slice` runs the program for the fuel it is given, so a stop takes effect between two slices wherever the program is. Loading goes one step at a time, so that a failed load is `Broken` and not `Exception`. A failure is told twice. `Failing` comes first, so that it counts as a failure whatever asks the process to end from then on. The traceback is then written in slices, `Finished` follows it, and its last 512 bytes stay for the error page, from a whole character.
 
-**The lock.** All processes share one `Ipc` behind a lock. The runner reaches it through `Platform::ipc`, before and after the program runs and never while it runs, so one process does not hold the others up for a slice. What is given to it is short: no call into Python, no allocation in the arena and no copy of more than a few hundred words, except one message of 512 bytes or one piece of a stream. A module keeps the same rule. The owner takes the lock itself for the calls of the supervisor.
+**The lock.** All processes share one `Ipc` behind a lock. The runner reaches it through `Platform::ipc`, before and after the program runs and never while it runs, so one process does not hold the others up for a slice. What is given to it is short: no call into Python, no allocation in the arena and no copy of more than a few hundred words, except one message of 512 bytes or one piece of a stream. A module keeps the same rule. The task of the supervisor takes the lock itself for its calls.
 
 `zeniba-host` has an owner for the computer in `sim`. It runs an app with both of its programs in virtual time, gives slices by wake sets, and its tests in `tests/apps` compare what they write.
 
@@ -183,3 +183,21 @@ Either may wait for the drive. `Found` is a hint: the folder can change before t
 **Case.** FAT compares names without case. `main.py` is found as `MAIN.PY`, and `import Foo` finds `foo.py`. `import Foo, foo` then runs the file twice and gives two modules, where a system with case raises `ImportError` for one of them. No check of a path depends on the case: the rules above look at the shape of a part, and the folder of the app is put in front by the system.
 
 **The drive** is any `Files` that takes paths from its root. `FatDrive` is that for the public volume of `zeniba-store`. It answers at once, and opens the volume for each call, so it is for the task that owns the volume. Its mark of a file comes from the first cluster, the size and the time of the folder entry. The driver does not say where a file begins, so the mark reads its first block and no more of the chain. The time has steps of 2 s, and a writer without a clock leaves it the same. So a file rewritten in place at its old size while it loads can go unseen, and what loads is then a mixture of both.
+
+## Owners
+
+Each task that runs processes has one `owner::Owner`: on core 0 one for the foreground process and the REPL, on core 1 one for the two background processes. The supervisor is in a third place. Orders go to the owner that has the process, as `owner::to` says, and `Report`s come back, which `owner::report` gives to the supervisor.
+
+- **One thing at a time.** An owner carries out orders between two slices, never during one. A report can still be on its way when the supervisor gives an order. The supervisor then takes what fits the state of the process and drops the rest. So a failure that crosses an `Exit` is recorded as the stop.
+- **Load.** The task makes the arena and the runner itself and hands the runner to `take`. If it cannot, it reports `Finished` with the cause.
+- **Turns.** `turn` runs one slice as `zeniba_core::turns` says. A process that waits gets no turn until `wake` or `deliver`. One whose drive does not answer gets one when its load deadline has come.
+- **Pause.** A paused process gets no turn. One that writes its traceback or runs `on_exit` does. A pause asked for while a program loads is sent after `Loaded`, so the program may run until it arrives: while `Loaded` waits in its queue, then `Pause` in its own, and to the end of the slice under way. Both queues are read between slices, and that time has to stay within the 100 ms that the plan gives each pause.
+- **Exit.** The order carries the time at which the supervisor gives up. An owner that gets it then or later starts no `on_exit`. A process that it was asked to end gets no turn from that time on, whether `on_exit` has started or not, and rests until the `Drop`.
+- **Over.** A process whose owner has said `Exited` gets no turn again, whatever wakes it. Only `Drop` is to come.
+- **Drop.** The runner goes with all it holds. Handles, the frame, leases and transfers are given back before the task sends `Dropped` on.
+- **Deadlines.** An owner rests until a deadline that its own task sees to. With one of another task, such as the supervisor's, its core would spin until that task has dealt with it.
+- **A sleep without a timer.** Its slices only look at the clock. The owner waits 1 ms between two of them, else the core is busy for the whole sleep.
+- **Reports of slices.** Only the foreground process sends them, one for each slice. Each carries the time of its slice, so the 5 s of "not responding" are counted between slices, however long a report waits.
+- **The lock.** An owner holds no lock on `Ipc`. The runner takes it through `Platform::ipc`, as above, never around output, a file or Python.
+- **For the tasks.** A wake-up that comes between `Did::Rest` and the sleep has to stay pending. The other core can set an earlier `Ipc` deadline while this one sleeps. The `WakeSet` of `expire` and `Closed` can name slots of the other owner and has to reach both. A full queue must neither drop nor reorder orders and reports.
+- **Jobs.** No library work runs as a job yet, so an owner lends no process. `zeniba_core::jobs` has both sides for when it does.

@@ -620,7 +620,7 @@ impl World {
                     }
                     continue;
                 }
-                Order::Exit(id) => {
+                Order::Exit(id, _) => {
                     let at = self.find(id).unwrap();
                     self.runners[at].1 = false;
                     if self.runners[at].0.exit() {
