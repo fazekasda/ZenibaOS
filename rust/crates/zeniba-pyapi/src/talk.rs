@@ -152,9 +152,9 @@ pub mod ipc {
     type Taking = (Handle<Service>, NewHandle<Call>);
 
     /// The next request and what answers it. Without `timeout_ms` it waits
-    /// for one, and with 0 it takes only what is there. `ipc.Timeout` when the
-    /// wait ends and nothing is there: what is there is given, also when a
-    /// callback held the program up past the time.
+    /// for one, and with 0 it takes only what is there. What is there when the
+    /// runner checks the wait is given, also after `timeout_ms`;
+    /// `ipc.Timeout` comes only when nothing is there.
     #[py_method(Service, name = "recv", keywords, finish = requested,
                 returns = "tuple[object, Call]")]
     pub fn recv(
@@ -213,8 +213,11 @@ pub mod ipc {
 
     /// The newest value of the topic that this subscription has not had.
     /// `ipc.PeerGone` once when its publisher goes, after which it waits for
-    /// the next. `timeout_ms` as with `Service.recv`. A `MemoryError` can take
-    /// the place of a `PeerGone`, which is then not told again.
+    /// the next. Without `timeout_ms` it waits, and with 0 it takes only what
+    /// is there. What is there when the runner checks the wait is given, also
+    /// after `timeout_ms`; `ipc.Timeout` comes only when nothing is there. A
+    /// `MemoryError` can take the place of a `PeerGone`, which is then not
+    /// told again.
     #[py_method(Subscription, name = "recv", keywords, finish = newer)]
     pub fn news(
         py: Py,
