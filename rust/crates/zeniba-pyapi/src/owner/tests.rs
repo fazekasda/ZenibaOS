@@ -1417,7 +1417,7 @@ fn a_stream_goes_to_another_program() {
     let mut system = System::new(&[source]);
     let id = system.start(Place::Foreground, 0);
     system.turns(2000);
-    assert_eq!(system.output(id), "a stream goes to another program\n");
+    assert_eq!(system.output(id), "an offer goes to another program\n");
 }
 
 /// `stream` looks at `to` and `mode` only as far as a name and a mode go: a
@@ -1506,4 +1506,91 @@ fn a_read_of_no_bytes_is_refused() {
     let client = system.start(Place::Foreground, 1);
     system.turns(5000);
     assert_eq!(system.output(client), "n must be at least 1\n");
+}
+
+/// A buffer is written in pieces, sealed and granted, and read where it lies
+/// through a view.
+#[test]
+fn a_buffer_is_written_once_and_read_by_another_program() {
+    let service = "import ipc\ns = ipc.serve('pics')\nbuf = ipc.buffer(3000)\n\
+                   data = memoryview(bytes(range(200)) * 10)\nwhile data:\n    \
+                   data = data[buf.write(data):]\nprint(buf.size)\nbuf.seal()\n\
+                   value, call = s.recv()\ncall.reply({'picture': buf.grant(call)})\n\
+                   buf.close()\nwhile True:\n    s.recv()\n";
+    let front = "import ipc, time\ntime.sleep_ms(1000)\n\
+                 with ipc.request('pics', 'cat')['picture'] as buf:\n    \
+                 view = buf.view()\n    print(buf.size, len(view), view[1], view[1999])\n    \
+                 print(bytes(view) == bytes(range(200)) * 10, bytes(view[198:202]))\n\
+                 try:\n    view[0]\nexcept ValueError as error:\n    print(error)\n";
+    let mut system = System::new(&[service, front]);
+    let service = system.start(Place::Background, 0);
+    let front = system.start(Place::Foreground, 1);
+    system.turns(20_000);
+    assert_eq!(system.output(service), "2000\n");
+    assert_eq!(
+        system.output(front),
+        "2000 2000 1 199\nTrue b'\\xc6\\xc7\\x00\\x01'\nthe shared buffer is gone\n"
+    );
+}
+
+/// What a buffer refuses, and what a view of it cannot do without a copy,
+/// which would read all of it in one step.
+#[test]
+fn a_buffer_says_what_it_refuses() {
+    let source = "import ipc\ndef why(call):\n    try:\n        call()\n    \
+                  except Exception as error:\n        print(type(error).__name__, error)\n\
+                  s = ipc.serve('me')\nwhy(lambda: ipc.buffer(0))\n\
+                  why(lambda: ipc.buffer(262145))\nbuf = ipc.buffer(4)\n\
+                  why(lambda: buf.view())\nwhy(lambda: buf.grant('me'))\n\
+                  print(buf.write(b'abcdef'), buf.write(b''), buf.size)\n\
+                  why(lambda: buf.write(b'x'))\nbuf.seal()\nwhy(lambda: buf.seal())\n\
+                  why(lambda: buf.write(b''))\nwhy(lambda: buf.grant('me'))\n\
+                  why(lambda: buf.grant('nobody'))\nwhy(lambda: buf.grant(7))\n\
+                  view = buf.view()\nwhy(lambda: view == b'abcd')\n\
+                  why(lambda: view == view)\nwhy(lambda: 97 in view)\n\
+                  why(lambda: hash(view))\nwhy(lambda: str(view, 'utf-8'))\n\
+                  why(lambda: view + b'')\nwhy(lambda: ipc.publish('t', view))\n\
+                  why(lambda: buf.write(view))\nprint(list(view[1:3]))\n\
+                  buf.close()\nwhy(lambda: view[0])\nwhy(lambda: bytes(view))\n\
+                  why(lambda: buf.size)\n";
+    let mut system = System::new(&[source]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(5000);
+    assert_eq!(
+        system.output(id),
+        "ValueError size must be 1 to 262144\nValueError size must be 1 to 262144\n\
+         ValueError seal the shared buffer first\nValueError seal the shared buffer first\n\
+         4 0 4\nValueError the shared buffer takes no more\n\
+         ValueError the shared buffer takes no more\n\
+         ValueError the shared buffer takes no more\n\
+         ValueError an offer goes to another program\nMissing [Errno 2] ENOENT\n\
+         TypeError argument has wrong type\n\
+         NotImplementedError copy a shared buffer with bytes() first\n\
+         NotImplementedError copy a shared buffer with bytes() first\nNotImplementedError \n\
+         TypeError unsupported type for __hash__: 'memoryview'\n\
+         NotImplementedError copy a shared buffer with bytes() first\n\
+         TypeError unsupported types for __add__: 'memoryview', 'bytes'\n\
+         TypeError argument has wrong type\n\
+         NotImplementedError copy a shared buffer with bytes() first\n[98, 99]\n\
+         ValueError the shared buffer is gone\nValueError the shared buffer is gone\n\
+         OSError \n"
+    );
+}
+
+/// The largest buffer: no call does all of it in one step.
+#[test]
+fn a_view_of_the_largest_buffer_is_read_in_pieces() {
+    let source = "import ipc\nbuf = ipc.buffer(262144)\npiece = bytes(512)\ni = 0\n\
+                  while i < 512:\n    buf.write(piece)\n    i += 1\nprint(buf.size)\n\
+                  buf.seal()\nview = buf.view()\nprint(len(view), view[-1], len(view[1:]))\n\
+                  print(sum(view[-3000:]))\n\
+                  print(len(bytes(view[:3000])))\n\
+                  try:\n    bytes(view)\nexcept MemoryError:\n    print('no room')\n";
+    let mut system = System::new(&[source]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(100_000);
+    assert_eq!(
+        system.output(id),
+        "262144\n262144 0 262143\n0\n3000\nno room\n"
+    );
 }

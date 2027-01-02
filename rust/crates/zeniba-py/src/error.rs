@@ -365,6 +365,12 @@ pub enum Refused {
     Size,
     /// A read of no bytes.
     Count,
+    /// A write to a shared buffer that takes no more.
+    Full,
+    /// A view or a grant of a shared buffer that is not sealed.
+    Unsealed,
+    /// The `size` of a shared buffer.
+    BufferSize,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -931,7 +937,10 @@ impl Error {
                 6 => Refused::End,
                 7 => Refused::Mode,
                 8 => Refused::Size,
-                _ => Refused::Count,
+                9 => Refused::Count,
+                10 => Refused::Full,
+                11 => Refused::Unsealed,
+                _ => Refused::BufferSize,
             }),
             _ => return None,
         })

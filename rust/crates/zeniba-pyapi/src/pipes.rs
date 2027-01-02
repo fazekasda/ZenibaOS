@@ -1,5 +1,6 @@
-//! The streams of one process: the ends and offers that it holds, by the
-//! numbers of their objects. `DESIGN.md` says who frees each.
+//! The streams and shared buffers of one process: the ends, buffers and offers
+//! that it holds, by the numbers of their objects. `DESIGN.md` says who frees
+//! each.
 //!
 //! An object that has been closed or collected is only marked here, as that
 //! happens without `Ipc`. [`Pipes::tidy`] gives it up.
@@ -7,6 +8,7 @@
 use core::num::NonZeroU64;
 
 use zeniba_core::codec::{HANDLE, Item, Reader};
+use zeniba_core::{BUFFER_HANDLES, BufferId, Buffers};
 use zeniba_core::{Error, Ipc, ProcessId, STREAM_ENDS, StreamEnd, StreamId, WakeSet};
 
 use crate::peers::Name;
@@ -16,6 +18,9 @@ use crate::peers::Name;
 pub(crate) const ENDS: usize = 16;
 /// Offers at once, and in one message.
 pub(crate) const OFFERS: usize = STREAM_ENDS;
+/// Buffer objects at once, as many as `zeniba-core` allows. Those that are
+/// closed take a place until the next look of the runner.
+pub(crate) const HELD: usize = BUFFER_HANDLES;
 
 #[derive(Clone, Copy)]
 pub(crate) struct End {
@@ -28,10 +33,22 @@ pub(crate) struct End {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct Held {
+    pub number: NonZeroU64,
+    /// `None` when the grant gave nothing any more when it was taken.
+    pub id: Option<BufferId>,
+    /// Bytes written, of the `size` that it takes.
+    pub len: u32,
+    pub size: u32,
+    pub sealed: bool,
+    closed: bool,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Offer {
     pub number: NonZeroU64,
-    /// The end of the maker.
-    pub id: StreamId,
+    /// The maker's end of the stream, `None` for a grant of a buffer.
+    pub stream: Option<StreamId>,
     pub peer: ProcessId,
     pub handle: [u8; HANDLE],
     /// The service that it was made for, `None` for a call.
@@ -39,14 +56,22 @@ pub(crate) struct Offer {
     closed: bool,
 }
 
-/// The maker's ends of the offers that went with a request or a reply.
-pub(crate) type Sent = [Option<StreamId>; OFFERS];
+/// What takes back an offer that has gone.
+#[derive(Clone, Copy)]
+pub(crate) enum Offered {
+    Stream(StreamId),
+    Grant([u8; HANDLE]),
+}
+
+/// The offers that went with a request or a reply.
+pub(crate) type Sent = [Option<Offered>; OFFERS];
 /// The numbers of the offers in a message that is to go.
 pub(crate) type Going = [Option<NonZeroU64>; OFFERS];
 
 pub(crate) struct Pipes {
     ends: [Option<End>; ENDS],
     offers: [Option<Offer>; OFFERS],
+    buffers: [Option<Held>; HELD],
 }
 
 /// The handle items of a message.
@@ -63,13 +88,19 @@ impl Pipes {
         Self {
             ends: [None; ENDS],
             offers: [None; OFFERS],
+            buffers: [None; HELD],
         }
     }
 
     pub(crate) fn reset(&mut self) {
-        let Self { ends, offers } = self;
+        let Self {
+            ends,
+            offers,
+            buffers,
+        } = self;
         ends.fill(None);
         offers.fill(None);
+        buffers.fill(None);
     }
 
     pub(crate) fn end(&self, number: NonZeroU64) -> Option<End> {
@@ -115,17 +146,135 @@ impl Pipes {
             writer: Some(writer),
             closed: false,
         });
-        if let Some(free) = self.offers.iter_mut().find(|entry| entry.is_none()) {
-            *free = Some(Offer {
-                number: numbers.1,
-                id,
-                peer,
-                handle,
-                name,
-                closed: false,
-            });
-        }
+        self.add_offer(Offer {
+            number: numbers.1,
+            stream: Some(id),
+            peer,
+            handle,
+            name,
+            closed: false,
+        });
         Ok(())
+    }
+
+    fn add_offer(&mut self, offer: Offer) {
+        if let Some(free) = self.offers.iter_mut().find(|entry| entry.is_none()) {
+            *free = Some(offer);
+        }
+    }
+
+    pub(crate) fn buffer(&self, number: NonZeroU64) -> Option<Held> {
+        let mut all = self.buffers.iter().flatten();
+        all.find(|held| held.number == number && !held.closed)
+            .copied()
+    }
+
+    /// How many more buffers there is a place for.
+    pub(crate) fn room_for_buffers(&self) -> usize {
+        self.buffers.iter().filter(|entry| entry.is_none()).count()
+    }
+
+    fn add_buffer(&mut self, held: Held) {
+        if let Some(free) = self.buffers.iter_mut().find(|entry| entry.is_none()) {
+            *free = Some(held);
+        }
+    }
+
+    /// Makes an empty buffer of `size` bytes for the object `number`.
+    pub(crate) fn make_buffer(
+        &mut self,
+        ipc: &mut Ipc<'_>,
+        process: ProcessId,
+        size: u32,
+        number: NonZeroU64,
+    ) -> Result<(), Error> {
+        if self.room_for_buffers() == 0 {
+            return Err(Error::Limit);
+        }
+        let id = ipc.buffers.create(&mut ipc.pool, process, size as usize)?;
+        self.add_buffer(Held {
+            number,
+            id: Some(id),
+            len: 0,
+            size,
+            sealed: false,
+            closed: false,
+        });
+        Ok(())
+    }
+
+    /// Appends to the buffer `number`, and says how much it took.
+    pub(crate) fn fill(
+        &mut self,
+        ipc: &mut Ipc<'_>,
+        number: NonZeroU64,
+        bytes: &[u8],
+    ) -> Result<usize, Error> {
+        let held = self.open_buffer(number)?;
+        let id = held.id.ok_or(Error::Stale)?;
+        let count = ipc.buffers.write(&mut ipc.pool, id, bytes)?;
+        held.len = held.len.saturating_add(count as u32);
+        Ok(count)
+    }
+
+    pub(crate) fn seal(&mut self, ipc: &mut Ipc<'_>, number: NonZeroU64) -> Result<(), Error> {
+        let held = self.open_buffer(number)?;
+        ipc.buffers.seal(held.id.ok_or(Error::Stale)?)?;
+        held.sealed = true;
+        Ok(())
+    }
+
+    /// Makes an offer of the buffer to `peer` for the object `offer`.
+    pub(crate) fn grant(
+        &mut self,
+        ipc: &mut Ipc<'_>,
+        number: NonZeroU64,
+        peer: ProcessId,
+        name: Option<Name>,
+        offer: NonZeroU64,
+    ) -> Result<(), Error> {
+        if self.offers.iter().all(Option::is_some) {
+            return Err(Error::Limit);
+        }
+        let id = self.open_buffer(number)?.id.ok_or(Error::Stale)?;
+        let handle = ipc.buffers.grant(id, peer)?;
+        self.add_offer(Offer {
+            number: offer,
+            stream: None,
+            peer,
+            handle,
+            name,
+            closed: false,
+        });
+        Ok(())
+    }
+
+    fn open_buffer(&mut self, number: NonZeroU64) -> Result<&mut Held, Error> {
+        let mut all = self.buffers.iter_mut().flatten();
+        all.find(|held| held.number == number && !held.closed)
+            .ok_or(Error::Stale)
+    }
+
+    /// Takes the buffer that `handle` grants, as [`Self::accept`] does an end.
+    pub(crate) fn accept_buffer(
+        &mut self,
+        ipc: &mut Ipc<'_>,
+        process: ProcessId,
+        handle: &[u8; HANDLE],
+        number: NonZeroU64,
+        closed: bool,
+    ) {
+        let id = ipc.buffers.accept(process, handle).ok();
+        let len = id.and_then(|id| ipc.buffers.length(id).ok());
+        let len = len.map_or(0, |len| len as u32);
+        self.add_buffer(Held {
+            number,
+            id,
+            len,
+            size: len,
+            sealed: true,
+            closed,
+        });
     }
 
     fn add_end(&mut self, end: End) -> bool {
@@ -167,7 +316,10 @@ impl Pipes {
         for (number, sent) in going.iter().zip(&mut sent) {
             for entry in &mut self.offers {
                 if let Some(offer) = entry.filter(|offer| Some(offer.number) == *number) {
-                    *sent = Some(offer.id);
+                    *sent = Some(match offer.stream {
+                        Some(id) => Offered::Stream(id),
+                        None => Offered::Grant(offer.handle),
+                    });
                     *entry = None;
                 }
             }
@@ -183,20 +335,35 @@ impl Pipes {
         for offer in self.offers.iter_mut().flatten() {
             offer.closed |= offer.number == number;
         }
+        for held in self.buffers.iter_mut().flatten() {
+            held.closed |= held.number == number;
+        }
     }
 
     /// Whether [`Self::tidy`] has something to do.
     pub(crate) fn untidy(&self) -> bool {
         self.ends.iter().flatten().any(|end| end.closed)
             || self.offers.iter().flatten().any(|offer| offer.closed)
+            || self.buffers.iter().flatten().any(|held| held.closed)
     }
 
     /// Gives up what has been closed.
-    pub(crate) fn tidy(&mut self, ipc: &mut Ipc<'_>, wake: &mut WakeSet) {
+    pub(crate) fn tidy(&mut self, ipc: &mut Ipc<'_>, process: ProcessId, wake: &mut WakeSet) {
         for entry in &mut self.offers {
             if let Some(offer) = entry.filter(|offer| offer.closed) {
                 // The peer cannot have accepted what it was never sent.
-                let _ = ipc.streams.withdraw(&mut ipc.pool, offer.id);
+                match offer.stream {
+                    Some(id) => withdraw_one(ipc, process, &Offered::Stream(id)),
+                    None => withdraw_one(ipc, process, &Offered::Grant(offer.handle)),
+                }
+                *entry = None;
+            }
+        }
+        for entry in &mut self.buffers {
+            if let Some(held) = entry.filter(|held| held.closed) {
+                if let Some(id) = held.id {
+                    let _ = ipc.buffers.close(&mut ipc.pool, id);
+                }
                 *entry = None;
             }
         }
@@ -213,10 +380,33 @@ impl Pipes {
     }
 }
 
-/// Gives up the streams of offers that went with a message which nobody will
-/// take. One that the peer has accepted is the peer's and stays.
-pub(crate) fn withdraw(ipc: &mut Ipc<'_>, sent: &Sent) {
-    for id in sent.iter().flatten() {
-        let _ = ipc.streams.withdraw(&mut ipc.pool, *id);
+/// Gives up the offers that went with a message which nobody will take. What
+/// the peer has accepted is the peer's and stays.
+pub(crate) fn withdraw(ipc: &mut Ipc<'_>, process: ProcessId, sent: &Sent) {
+    for offered in sent.iter().flatten() {
+        withdraw_one(ipc, process, offered);
+    }
+}
+
+fn withdraw_one(ipc: &mut Ipc<'_>, process: ProcessId, offered: &Offered) {
+    // Each fails only for what is the peer's by now or is gone.
+    let _ = match offered {
+        Offered::Stream(id) => ipc.streams.withdraw(&mut ipc.pool, *id),
+        Offered::Grant(handle) => ipc.buffers.withdraw(&mut ipc.pool, process, handle),
+    };
+}
+
+/// Refuses the offer `handle`, of a stream or a buffer, that was made to the
+/// process.
+pub(crate) fn refuse(
+    ipc: &mut Ipc<'_>,
+    process: ProcessId,
+    handle: &[u8; HANDLE],
+    wake: &mut WakeSet,
+) {
+    if Buffers::is_grant(handle) {
+        let _ = ipc.buffers.refuse(&mut ipc.pool, process, handle);
+    } else if let Ok(woken) = ipc.streams.refuse(&mut ipc.pool, process, handle) {
+        *wake = wake.union(woken);
     }
 }
