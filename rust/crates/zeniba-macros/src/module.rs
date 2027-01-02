@@ -584,14 +584,15 @@ fn function(item: &mut ItemFn, marker: &Attribute, role: Role, output: &mut Outp
         }
     };
     // The handle is kept, so the second part raises if a callback has closed
-    // it while the result waited.
+    // it while the result waited. The VM refuses a wait of `__next__` whose
+    // first kept value is another handle.
     let item_of = role == Role::Method && name == "__next__";
     if let (true, Some(class), Some(finish)) = (item_of, &class_ident, &finish)
-        && !finish.kept.iter().any(|ty| is_receiver(ty, class))
+        && !finish.kept.first().is_some_and(|ty| is_receiver(ty, class))
     {
         return Err(Error::new(
             params_span(&item.sig),
-            "`__next__` keeps its own handle for its second part, \
+            "`__next__` keeps its own handle, first, for its second part, \
              so that a closed iterator gives no item",
         ));
     }

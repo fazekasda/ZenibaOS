@@ -12,6 +12,7 @@ use std::vec::Vec;
 use super::testing::*;
 use super::*;
 use crate::compile::parser::Input;
+use crate::handle::Handle;
 use crate::module::ModuleList;
 use crate::opcode::*;
 use crate::ops::BinaryOp;
@@ -27,6 +28,8 @@ struct Board {
     kept: Vec<u32>,
     /// The number of the one handler.
     handler: Option<u32>,
+    /// The handle that a wrong `__next__` keeps for every later one.
+    stash: Option<Handle<sample::Wrong>>,
     /// Added to the numbers that are given.
     base: u64,
     /// How often the parts of the large wait have run.
@@ -222,6 +225,29 @@ mod sample {
         tries.set(tries.get() + 1);
         py.zeroed_bytes(12_000)?;
         Ok((outcome != Value::NONE).then_some(outcome))
+    }
+
+    /// A mistake of a module: `__next__` keeps another handle.
+    #[py_class(kind = 4, name = "list")]
+    pub struct Wrong;
+
+    #[py_fn(name = "tuple")]
+    pub fn wrong(mut py: Py) -> Result<NewHandle<Wrong>, Fault> {
+        let handle = py.new_handle::<Wrong>()?;
+        py.commit_open(handle, (), |host: &mut Board, ()| host.open())
+    }
+
+    #[py_method(Wrong, name = "__next__", finish = wrong_done)]
+    pub fn wrong_next(py: Py, this: Handle<Wrong>) -> Result<Waits<(Handle<Wrong>,)>, Fault> {
+        let host = py.commit::<Board>()?;
+        host.started += 1;
+        let kept = *host.stash.get_or_insert(this);
+        Ok(Waits::new(host.started, (kept,)))
+    }
+
+    #[py_finish]
+    pub fn wrong_done(_py: Py, outcome: Value, _this: Handle<Wrong>) -> Option<Value> {
+        Some(outcome)
     }
 
     /// No iterator: a function may have this name.
@@ -1396,7 +1422,7 @@ fn the_stub_of_an_iterator_says_what_it_gives() {
             "{class}"
         );
     }
-    assert_eq!(sample::STUB.matches("def __iter__").count(), 2);
+    assert_eq!(sample::STUB.matches("def __iter__").count(), 3);
     assert!(sample::STUB.contains("def __next__() -> int | None:"));
 }
 
@@ -1490,4 +1516,30 @@ for x in sample.filter():
     });
     assert_eq!(written, "1\n2\n");
     assert_eq!(board.closed, []);
+}
+
+/// The first walk is of the handle that is kept, the second of another one.
+#[test]
+fn a_next_that_keeps_another_handle_ends_the_program() {
+    for source in [
+        "
+import sample
+print(next(sample.tuple()))
+for x in sample.tuple():
+    print('item')
+",
+        "
+import sample
+print(next(sample.tuple()))
+sample.tuple().__next__()
+print('item')
+",
+    ] {
+        let (_, written) = sourced(source, |vm, run| {
+            assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+            assert!(vm.deliver(1, number(5)));
+            assert_eq!(run(vm), Status::Corrupt);
+        });
+        assert_eq!(written, "5\n");
+    }
 }
