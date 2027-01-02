@@ -223,6 +223,38 @@ pub struct Badge {
 static NOTICES: Channel<CriticalSectionRawMutex, (Source, SystemNotice, Micros), 2> =
     Channel::new();
 
+/// The error page of the foreground process that failed last, made by its
+/// owner from the end of the traceback. The supervisor shows it if it is that
+/// of the process it asks a page for.
+static FAILED: Mutex<CriticalSectionRawMutex, RefCell<Option<(ProcessId, SystemPage)>>> =
+    Mutex::new(RefCell::new(None));
+
+/// The class that a failure has when no traceback says one.
+fn class_of(cause: Cause) -> &'static str {
+    match cause {
+        Cause::ArenaFull => "MemoryError",
+        _ => "Error",
+    }
+}
+
+/// Keeps the page of a foreground process that has just failed.
+fn keep_page(owner: &mut Owner<'static, Badge, 2>, report: Report) {
+    let Report::Finished(id, Err(cause)) = report else {
+        return;
+    };
+    if id.slot() != Slot::Foreground {
+        return;
+    }
+    let Some(runner) = owner.runner(id) else {
+        return;
+    };
+    let Some(folder) = runner.host().map(|host| host.platform.folder) else {
+        return;
+    };
+    let page = SystemPage::traceback(folder, runner.error_text(), class_of(cause));
+    FAILED.lock(|kept| *kept.borrow_mut() = Some((id, page)));
+}
+
 impl Platform for Badge {
     fn write(&mut self, bytes: &[u8]) {
         if let Ok(text) = core::str::from_utf8(bytes) {
@@ -420,6 +452,9 @@ async fn own(ipc: &'static Lock, memory: Memory, side: usize, party: Party) -> !
         match owner.turn(&mut task, deadline.map(turns::micros)) {
             Did::Ran(report) => {
                 if let Some(report) = report {
+                    // Before the report: the supervisor asks for the page
+                    // because of it.
+                    keep_page(&mut owner, report);
                     REPORTS.send(report).await;
                 }
                 // On core 0 the other tasks run now. On core 1 this changes
@@ -587,6 +622,14 @@ async fn room(waits: [bool; 3]) {
     if let Either3::First(()) = select3(orders(front, FRONT), orders(back, BACK), commands).await {}
 }
 
+/// The folder of the app with this number.
+fn folder_of(app: App) -> &'static str {
+    let number = (app.0 as usize).checked_sub(1);
+    number
+        .and_then(|at| TEST_APPS.get(at))
+        .map_or("app", |(_, folder)| folder)
+}
+
 /// Whether two names are one folder of the drive, which ignores case. Only
 /// that of ASCII letters is ignored here: the drive keeps apart some names that
 /// the full rules of Unicode would join, and the names of [`TEST_APPS`] are
@@ -694,25 +737,26 @@ impl System {
                 Order::Pause(_) | Order::Resume(_) | Order::Exit(..) => {
                     self.send(order, Message::Order(order));
                 }
-                Order::ShowError { serial, cause, .. } => {
-                    // The traceback stays with the owner for now.
-                    let class = match cause {
-                        Cause::ArenaFull => "MemoryError",
-                        _ => "Error",
-                    };
-                    let page = SystemPage::Error {
-                        app: Short::new("app"),
-                        class: Short::new(class),
-                        message: Short::new(""),
-                        file: Short::new(""),
-                        line: 0,
-                    };
+                Order::ShowError {
+                    serial,
+                    process,
+                    app,
+                    cause,
+                } => {
+                    // A process that never ran has no traceback.
+                    let kept = FAILED.lock(|kept| {
+                        kept.borrow_mut()
+                            .take_if(|(of, _)| *of == process)
+                            .map(|(_, page)| page)
+                    });
+                    let page = kept.unwrap_or_else(|| {
+                        SystemPage::traceback(folder_of(app), &[], class_of(cause))
+                    });
+                    log!("system: error page of {}", folder_of(app));
                     self.screen.push(Command::Show(page, serial));
                 }
-                Order::ShowNotResponding { serial, .. } => {
-                    let page = SystemPage::NotResponding {
-                        app: Short::new("app"),
-                    };
+                Order::ShowNotResponding { serial, app, .. } => {
+                    let page = SystemPage::not_responding(folder_of(app));
                     self.screen.push(Command::Show(page, serial));
                 }
                 Order::WithdrawError => self.screen.push(Command::Withdraw(Rank::Error)),

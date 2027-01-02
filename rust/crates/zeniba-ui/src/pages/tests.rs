@@ -157,3 +157,38 @@ fn a_cut_app_name_says_so() {
     assert!(reads(&page, 40, "€€€€€€€€€€... does not"));
     assert!(reads(&page, 58, "answer."));
 }
+
+#[test]
+fn the_error_page_says_the_line_of_a_traceback() {
+    let page = |text: &[u8]| match SystemPage::traceback("app", text, "Error") {
+        SystemPage::Error {
+            class,
+            message,
+            file,
+            line,
+            ..
+        } => (
+            std::string::String::from(class.as_str()),
+            std::string::String::from(message.as_str()),
+            std::string::String::from(file.as_str()),
+            line,
+        ),
+        _ => panic!("not the error page"),
+    };
+    let said = |class: &str, message: &str, file: &str, line| {
+        (class.into(), message.into(), file.into(), line)
+    };
+    let two = b"Traceback (most recent call last):\n  File \"main.py\", line 3, in <module>\n  \
+        File \"pkg/one.py\", line 12, in f\nValueError: too: much\nof it\n";
+    assert_eq!(page(two), said("ValueError", "too: much", "pkg/one.py", 12));
+    // The start may be cut off, and an exception may have no message.
+    let cut = b"le \"main.py\", line 3, in f\n  File \"main.py\", line 7\nKeyboardInterrupt\n";
+    assert_eq!(page(cut), said("KeyboardInterrupt", "", "main.py", 7));
+    let alone = b"OSError: the drive did not answer";
+    assert_eq!(
+        page(alone),
+        said("OSError", "the drive did not answer", "", 0)
+    );
+    assert_eq!(page(b""), said("Error", "", "", 0));
+    assert_eq!(page(b"\xff\xfe"), said("Error", "", "", 0));
+}

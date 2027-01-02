@@ -72,6 +72,9 @@ pub trait Files {
     /// operation of a call that was answered `Later`, when its result has come
     /// and the call is made again now. `None` when the calls are new ones. A
     /// drive that answers at once need not care.
+    ///
+    /// Every caller of these methods that can be answered `Later` must say it,
+    /// or a drive that keeps calls takes each for a new one.
     fn resume(&mut self, operation: Option<u32>) {
         let _ = operation;
     }

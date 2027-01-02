@@ -80,7 +80,8 @@ pub fn carry_out<'m>(ui: &mut SystemUi<'m>, command: Command<'m>) -> Option<Even
 /// The releases and the press of HOME that the input channel had no room for.
 /// Whoever sends inputs keeps one of these, so that no button stays held for
 /// ever and HOME is not lost. A release arrives if and only if its press did,
-/// and any other press may be lost.
+/// except when the app ended while the button was held, and any other press may
+/// be lost.
 #[derive(Default)]
 pub struct Releases {
     /// Oldest first, all `None` at the end. One place for the release of each
