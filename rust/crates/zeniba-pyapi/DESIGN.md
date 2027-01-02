@@ -140,6 +140,15 @@ What the next tasks use:
 - **Modules `zeniba` and `ipc` (RS33).** They take `ProcessHost<P>` as their host. `new_operation` numbers what they wait for, `on_exit` holds the number of that function and `alive` is set by `present` and by taking an event. `Runner::call`, `deliver` and `release` are their way in. A module takes the marks of its own timers with `Timers::take`, by the ids that it keeps, and nothing calls `take_fired` for a Python process, which would take the marks of sleeps. `deliver` answers `false` when nothing waits, and the caller then releases what the result refers to. What was delivered and never fetched belongs to the process in `Ipc`, and goes at `dropped`. A module whose result holds more than that has to decide when it goes earlier.
 - **Leases (RS38).** A lease belongs to the process id, `Runner::id`, and ends with `Drop`.
 
+## The module `zeniba`
+
+`badge` is the module and `process` is what it shares with the runner, which `module_state` gives to the wrappers beside the host of the platform. A function only notes what it waits for. `Runner` serves the notes before and after a run: it shows a notice with `Platform::notify`, outside the lock of `Ipc`, and then takes the lock once for the timers and events.
+
+- **Events.** `events(every)` makes an object whose number holds the interval. Its periodic timer is made at the first wait, and 4 objects tick at once. The one that was used longest ago starts again.
+- **Nothing is lost.** An event stays in `ProcessState` until the second part of `__next__` has made its value. A wait that ends otherwise, by an exception or a close, leaves it for the next one. A close ends the wait, whose second part then raises `OSError`.
+- **One at a time.** With two waits, of the program and of a call above it, only the newest gets an event.
+- **`on_exit`** is a kept function. `Runner::exit` starts it and cancels the ticks first.
+
 ## Apps
 
 An app is a folder directly under `rust-apps/` on the drive with a `main.py` or a `main.mpy`, and an optional `app.json`. `app` holds what is pure and of a fixed size, so the launcher (RS61) and the loader can use it without a process.

@@ -69,6 +69,7 @@ pub mod zeniba {
         state.wait(Wait::Next {
             operation,
             number: this.number(),
+            closed: false,
         });
         Ok(Waits::new(operation, (this,)))
     }
@@ -78,12 +79,15 @@ pub mod zeniba {
     pub fn next_done(
         mut py: Py,
         outcome: Value,
-        _this: Handle<Events>,
+        this: Handle<Events>,
     ) -> Result<Value, Fault> {
         let code = outcome.as_int().ok_or(Fault::Corrupt)?;
         let (kind, button) = (code >> 8, code & 0xFF);
         let what = (kind != TICK).then_some(button);
-        py.value((kind, what))
+        let event = py.value((kind, what))?;
+        let kind = u16::try_from(kind).map_err(|_| Fault::Corrupt)?;
+        py.commit::<ProcessState>()?.taken(this.number(), kind);
+        Ok(event)
     }
 
     /// The name of the folder of the app.

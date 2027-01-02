@@ -674,19 +674,35 @@ impl<'m, P: Platform> Runner<'m, P> {
         let state = &mut host.state;
         host.platform.ipc(|ipc, now| {
             state.drop_closed(ipc);
-            for (at, over) in over.iter_mut().enumerate() {
-                let Some(Some(Wait::Next { operation, number })) = state.waits.get(at).copied()
-                else {
-                    continue;
-                };
-                let Some((kind, button)) = state.next_event(ipc, id, now, number) else {
-                    continue;
-                };
+            // A wait of a closed object ends, and its second part raises. Of
+            // the others only the newest can go on, so only it gets an event.
+            let mut newest = None;
+            for ((at, wait), over) in state.waits.iter_mut().enumerate().zip(&mut over) {
+                match *wait {
+                    Some(Wait::Next {
+                        operation,
+                        closed: true,
+                        ..
+                    }) => {
+                        *over = Value::int(0).map(|nothing| (operation, nothing));
+                        *wait = None;
+                    }
+                    Some(Wait::Next {
+                        operation, number, ..
+                    }) if newest.is_none_or(|(_, last, _)| operation > last) => {
+                        newest = Some((at, operation, number));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((at, operation, number)) = newest
+                && let Some((kind, button)) = state.next_event(ipc, id, now, number)
+                && let Some(over) = over.get_mut(at)
+                && let Some(wait) = state.waits.get_mut(at)
+            {
                 let code = i32::from(kind) << 8 | i32::from(button as u8);
                 *over = Value::int(code).map(|code| (operation, code));
-                if let Some(wait) = state.waits.get_mut(at) {
-                    *wait = None;
-                }
+                *wait = None;
             }
         });
         let mut served = false;

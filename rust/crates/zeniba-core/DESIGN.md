@@ -36,6 +36,7 @@ These rules hold for every structure in this crate. New ways of communication fo
 
 - A bounded queue refuses with `Busy`, and a table of things that the caller holds with `Limit`. Nothing that was accepted is pushed out.
 - An event that the queue refuses is also counted (`Events::dropped`).
+- Buttons go through `Events::button`. A press is taken only if there is room for it, for its release and for the releases of the buttons already held, and other events leave that room free. So a release of a press that was taken is never lost, and a release without such a press does nothing. A full queue therefore loses newer presses.
 
 ## Operations and timers
 

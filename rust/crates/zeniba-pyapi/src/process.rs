@@ -58,8 +58,13 @@ impl<const N: usize> Short<N> {
 /// A wait of a module, which the runner ends.
 #[derive(Clone, Copy)]
 pub(crate) enum Wait {
-    /// The next event of the object with this number.
-    Next { operation: u32, number: NonZeroU64 },
+    /// The next event of the object with this number, which has been closed
+    /// since or not.
+    Next {
+        operation: u32,
+        number: NonZeroU64,
+        closed: bool,
+    },
     Notify {
         operation: u32,
         title: Short<NOTICE_TEXT>,
@@ -97,6 +102,9 @@ pub struct ProcessState {
     pub(crate) foreground: bool,
     pub(crate) name: Short<NAME>,
     pub(crate) waits: [Option<Wait>; WAITS],
+    /// The button event that is out of `Ipc` and that the program has not
+    /// taken yet.
+    pending: Option<(u16, u32)>,
     ticks: [Option<Ticks>; LOOPS],
     operations: u32,
     /// The objects that have been made.
@@ -112,6 +120,7 @@ impl ProcessState {
             foreground: true,
             name: Short::EMPTY,
             waits: [None; WAITS],
+            pending: None,
             ticks: [None; LOOPS],
             operations: 0,
             objects: 0,
@@ -147,6 +156,27 @@ impl ProcessState {
         if let Some(ticks) = all.find(|ticks| ticks.number == number) {
             ticks.closed = true;
         }
+        for wait in self.waits.iter_mut().flatten() {
+            if let Wait::Next {
+                number: of, closed, ..
+            } = wait
+            {
+                *closed |= *of == number;
+            }
+        }
+    }
+
+    /// The program has the event of this kind that the object with this
+    /// number got.
+    pub(crate) fn taken(&mut self, number: NonZeroU64, kind: u16) {
+        if kind != TICK {
+            self.pending = None;
+            return;
+        }
+        let mut all = self.ticks.iter_mut().flatten();
+        if let Some(ticks) = all.find(|ticks| ticks.number == number) {
+            ticks.due = false;
+        }
     }
 
     /// Whether [`Self::drop_closed`] has something to do.
@@ -174,7 +204,8 @@ impl ProcessState {
     }
 
     /// The next event for the object with this number, if there is one: the
-    /// kind and the button. Buttons go before the tick.
+    /// kind and the button. Buttons go before the tick. It is there until
+    /// [`Self::taken`], so a wait that ends otherwise loses nothing.
     pub(crate) fn next_event(
         &mut self,
         ipc: &mut Ipc<'_>,
@@ -194,13 +225,17 @@ impl ProcessState {
         if ticks.timer.is_some_and(|timer| ipc.timers.take(timer) == Ok(true)) {
             ticks.due = true;
         }
-        while let Ok(Some(event)) = ipc.events.take(process) {
+        let tick = ticks.due.then_some((TICK, 0));
+        while self.pending.is_none() {
+            let Ok(Some(event)) = ipc.events.take(process) else {
+                break;
+            };
             // Other kinds are for modules that are not there yet.
             if matches!(event.kind, BUTTON_PRESS | BUTTON_RELEASE) {
-                return Some((event.kind, event.arg));
+                self.pending = Some((event.kind, event.arg));
             }
         }
-        core::mem::take(&mut ticks.due).then_some((TICK, 0))
+        self.pending.or(tick)
     }
 
     /// The entry of `number`, made if there is none, with a first tick at once.

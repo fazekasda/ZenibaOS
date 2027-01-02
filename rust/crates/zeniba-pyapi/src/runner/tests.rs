@@ -54,7 +54,7 @@ mod net {
     }
 }
 
-static MODULES: ModuleList = ModuleList::new(&[&net::MODULE]);
+static MODULES: ModuleList = ModuleList::new(&[&net::MODULE, &crate::badge::zeniba::MODULE]);
 
 #[derive(Default)]
 struct Board {
@@ -339,6 +339,7 @@ fn an_exit_takes_effect_wherever_the_program_is() {
         "try:\n    while True:\n        pass\nfinally:\n    print('no')\n",
         "import time\ntime.sleep(100)\n",
         "l = list(range(2000))\nwhile True:\n    sorted(l)\n",
+        "import zeniba\nfor event in zeniba.events(every=1000):\n    pass\n",
     ];
     for program in programs {
         let source =
@@ -1424,5 +1425,35 @@ fn a_slice_tells_whether_it_used_its_fuel_or_only_looked() {
         one.run(40);
         assert!(!one.runner.used_its_fuel());
         assert_eq!(one.runner.polls(), full);
+    }
+}
+
+/// Closed, and an exception at the waiting line: neither takes an event, and
+/// the next wait gets it.
+#[test]
+fn a_wait_for_events_that_ends_otherwise_takes_none() {
+    let ends = [
+        ("e.close()", "OSError", "zeniba.events()"),
+        ("raise ValueError", "ValueError", "e"),
+    ];
+    for (end, error, again) in ends {
+        let source = std::format!(
+            "import net, zeniba\ne = zeniba.events()\ndef f(x):\n    {end}\nnet.add(f)\n\
+             try:\n    next(e)\nexcept {error}:\n    print('ended')\nprint(next({again}))\n"
+        );
+        for pressed_first in [false, true] {
+            let mut one = One::new(&source);
+            one.run(40);
+            let number = one.kept();
+            let id = one.runner.id();
+            assert!(one.runner.call(number, Value::NONE));
+            if !pressed_first {
+                one.run(40);
+                assert_eq!(one.written(), "ended\n", "{end}");
+            }
+            one.ipc.lock().events.button(id, 4, true).unwrap();
+            assert_eq!(one.end(), Turn::Finished(Ok(())), "{end}");
+            assert_eq!(one.written(), "ended\n(1, 4)\n", "{end} {pressed_first}");
+        }
     }
 }
