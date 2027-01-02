@@ -12,9 +12,8 @@ use zeniba_core::{Ipc, ProcessId, Time, TimerId};
 /// Waits of the modules of one process at once: the program's and that of one
 /// call.
 pub(crate) const WAITS: usize = 2;
-/// Objects of `zeniba.events` whose ticks go on at once. The one that was used
-/// longest ago starts again.
-const LOOPS: usize = 4;
+/// The longest `every` of `zeniba.events` in ms, a little over two hours.
+pub(crate) const EVERY_MAX: u32 = (1 << 23) - 1;
 /// The longest name of a folder.
 const NAME: usize = 51;
 /// Bytes of the title and of the text of a notice that are kept.
@@ -64,6 +63,8 @@ pub(crate) enum Wait {
         operation: u32,
         number: NonZeroU64,
         closed: bool,
+        /// Wakes the process for the next tick.
+        timer: Option<TimerId>,
     },
     Notify {
         operation: u32,
@@ -80,16 +81,72 @@ impl Wait {
     }
 }
 
-/// The ticks of one object of `zeniba.events`.
+/// What the number of an object of `zeniba.events` holds, so that each keeps
+/// its own time and there is no limit to how many there are. Only the second
+/// part of `__next__` changes it, so a tick that the program has not taken
+/// stays due.
+///
+/// | Bits | Contents |
+/// | --- | --- |
+/// | 0 to 31 | When the next tick is due, the low bits of the time in ms |
+/// | 32 to 54 | `every` in ms, 0 for no ticks |
+/// | 55 | The first tick has not come |
+/// | 56 to 63 | Which object, 1 to 255 |
 #[derive(Clone, Copy)]
-struct Ticks {
-    number: NonZeroU64,
-    timer: Option<TimerId>,
-    /// A tick has come that the program has not taken.
-    due: bool,
-    /// The object has been closed.
-    closed: bool,
-    used: u32,
+pub(crate) struct Ticks {
+    pub due: u32,
+    pub every: u32,
+    pub fresh: bool,
+    pub id: u8,
+}
+
+impl Ticks {
+    pub(crate) fn of(number: NonZeroU64) -> Self {
+        let bits = number.get();
+        Self {
+            due: bits as u32,
+            every: (bits >> 32) as u32 & EVERY_MAX,
+            fresh: bits >> 55 & 1 != 0,
+            id: (bits >> 56) as u8,
+        }
+    }
+
+    pub(crate) fn number(self) -> NonZeroU64 {
+        let bits = u64::from(self.id) << 56
+            | u64::from(self.fresh) << 55
+            | u64::from(self.every & EVERY_MAX) << 32
+            | u64::from(self.due);
+        // `id` is never 0.
+        NonZeroU64::new(bits).unwrap_or(NonZeroU64::MIN)
+    }
+
+    /// Milliseconds until the next tick, 0 when it is due. `None` without
+    /// ticks.
+    fn left(self, now: u32) -> Option<u32> {
+        let left = self.due.wrapping_sub(now);
+        match (self.every, self.fresh) {
+            (0, _) => None,
+            (_, true) => Some(0),
+            // Due at most half the range of the clock ago.
+            _ => Some(if left > i32::MAX as u32 { 0 } else { left }),
+        }
+    }
+
+    /// What the number becomes when the tick is taken at `now`. Ticks that
+    /// nobody took do not pile up.
+    fn after(self, now: u32) -> Self {
+        let next = self.due.wrapping_add(self.every);
+        let keeps = !self.fresh && now.wrapping_sub(self.due) < self.every;
+        Self {
+            due: if keeps {
+                next
+            } else {
+                now.wrapping_add(self.every)
+            },
+            fresh: false,
+            ..self
+        }
+    }
 }
 
 /// The state of the modules of one process. A new process gets a new one.
@@ -105,11 +162,15 @@ pub struct ProcessState {
     /// The button event that is out of `Ipc` and that the program has not
     /// taken yet.
     pending: Option<(u16, u32)>,
-    ticks: [Option<Ticks>; LOOPS],
+    /// The last event that the program took was a tick, so a button goes
+    /// first when both are there.
+    ticked: bool,
+    /// What the number of the object becomes with the tick that is on its
+    /// way.
+    next_number: Option<NonZeroU64>,
     operations: u32,
     /// The objects that have been made.
     objects: u32,
-    uses: u32,
 }
 
 impl ProcessState {
@@ -121,10 +182,10 @@ impl ProcessState {
             name: Short::EMPTY,
             waits: [None; WAITS],
             pending: None,
-            ticks: [None; LOOPS],
+            ticked: true,
+            next_number: None,
             operations: 0,
             objects: 0,
-            uses: 0,
         }
     }
 
@@ -138,9 +199,14 @@ impl ProcessState {
     /// The number of a new object of `zeniba.events` with a tick every
     /// `every` ms, 0 for none.
     pub(crate) fn new_events(&mut self, every: u32) -> NonZeroU64 {
-        self.objects = self.objects.wrapping_add(1).max(1);
-        let number = u64::from(self.objects) << 32 | u64::from(every);
-        NonZeroU64::new(number).unwrap_or(NonZeroU64::MIN)
+        self.objects = self.objects.wrapping_add(1);
+        let ticks = Ticks {
+            due: 0,
+            every,
+            fresh: every > 0,
+            id: (self.objects % 255) as u8 + 1,
+        };
+        ticks.number()
     }
 
     /// Notes a wait. There is room for the program's and for one of a call,
@@ -152,83 +218,63 @@ impl ProcessState {
     }
 
     pub(crate) fn close_events(&mut self, number: NonZeroU64) {
-        let mut all = self.ticks.iter_mut().flatten();
-        if let Some(ticks) = all.find(|ticks| ticks.number == number) {
-            ticks.closed = true;
-        }
+        let id = Ticks::of(number).id;
         for wait in self.waits.iter_mut().flatten() {
             if let Wait::Next {
                 number: of, closed, ..
             } = wait
             {
-                *closed |= *of == number;
+                *closed |= Ticks::of(*of).id == id;
             }
         }
     }
 
-    /// The program has the event of this kind that the object with this
-    /// number got.
-    pub(crate) fn taken(&mut self, number: NonZeroU64, kind: u16) {
+    /// The number that the object gets when the event of this kind is taken.
+    pub(crate) fn next_number(&self, kind: u16) -> Option<NonZeroU64> {
+        self.next_number.filter(|_| kind == TICK)
+    }
+
+    /// The program has the event of this kind. With a tick, the number that
+    /// its object has from now on, which a wait of the same object takes too.
+    pub(crate) fn taken(&mut self, kind: u16) -> Option<NonZeroU64> {
+        self.ticked = kind == TICK;
         if kind != TICK {
             self.pending = None;
-            return;
+            return None;
         }
-        let mut all = self.ticks.iter_mut().flatten();
-        if let Some(ticks) = all.find(|ticks| ticks.number == number) {
-            ticks.due = false;
-        }
-    }
-
-    /// Whether [`Self::drop_closed`] has something to do.
-    pub(crate) fn has_closed(&self) -> bool {
-        self.ticks.iter().flatten().any(|ticks| ticks.closed)
-    }
-
-    /// Cancels the timers of the closed objects.
-    pub(crate) fn drop_closed(&mut self, ipc: &mut Ipc<'_>) {
-        for entry in &mut self.ticks {
-            if let Some(ticks) = entry.filter(|ticks| ticks.closed) {
-                cancel(ipc, ticks.timer);
-                *entry = None;
+        let next = self.next_number.take()?;
+        let id = Ticks::of(next).id;
+        for wait in self.waits.iter_mut().flatten() {
+            if let Wait::Next { number, .. } = wait
+                && Ticks::of(*number).id == id
+            {
+                *number = next;
             }
         }
+        Some(next)
     }
 
-    /// Cancels all ticks, for a process that only runs `on_exit` from now on.
-    pub(crate) fn drop_ticks(&mut self, ipc: &mut Ipc<'_>) {
-        for entry in &mut self.ticks {
-            if let Some(ticks) = entry.take() {
-                cancel(ipc, ticks.timer);
+    /// Cancels the waits, for a process that only runs `on_exit` from now on.
+    pub(crate) fn drop_waits(&mut self, ipc: &mut Ipc<'_>) {
+        for entry in &mut self.waits {
+            if let Some(Wait::Next { timer, .. }) = entry.take() {
+                cancel(ipc, timer);
             }
         }
     }
 
     /// The next event for the object with this number, if there is one: the
-    /// kind and the button. Buttons go before the tick. It is there until
-    /// [`Self::taken`], so a wait that ends otherwise loses nothing.
+    /// kind and the button. A button and a due tick take turns. It is there
+    /// until [`Self::taken`], so a wait that ends otherwise loses nothing.
+    /// Without an event, `timer` is set for the next tick.
     pub(crate) fn next_event(
         &mut self,
         ipc: &mut Ipc<'_>,
         process: ProcessId,
         now: Time,
         number: NonZeroU64,
+        timer: &mut Option<TimerId>,
     ) -> Option<(u16, u32)> {
-        // The low half of the number, as `new_events` made it.
-        let every = u64::from(number.get() as u32);
-        self.uses = self.uses.wrapping_add(1);
-        let uses = self.uses;
-        let ticks = self.ticks_of(ipc, number, every > 0);
-        ticks.used = uses;
-        if every > 0 && ticks.timer.is_none() {
-            ticks.timer = ipc.timers.every(process, now, every).ok();
-        }
-        if ticks
-            .timer
-            .is_some_and(|timer| ipc.timers.take(timer) == Ok(true))
-        {
-            ticks.due = true;
-        }
-        let tick = ticks.due.then_some((TICK, 0));
         while self.pending.is_none() {
             let Ok(Some(event)) = ipc.events.take(process) else {
                 break;
@@ -238,38 +284,24 @@ impl ProcessState {
                 self.pending = Some((event.kind, event.arg));
             }
         }
-        self.pending.or(tick)
-    }
-
-    /// The entry of `number`, made if there is none, with a first tick at once.
-    fn ticks_of(&mut self, ipc: &mut Ipc<'_>, number: NonZeroU64, tick: bool) -> &mut Ticks {
-        let of_number = |entry: &Option<Ticks>| entry.is_some_and(|t| t.number == number);
-        let at = self.ticks.iter().position(of_number).unwrap_or_else(|| {
-            // A free entry counts as used longest ago.
-            let ages = self.ticks.iter().map(|entry| entry.map_or(0, |t| t.used));
-            let oldest = ages.enumerate().min_by_key(|&(_, used)| used);
-            oldest.map_or(0, |(at, _)| at)
-        });
-        let [first, rest @ ..] = &mut self.ticks;
-        let entry = match at.checked_sub(1).and_then(|at| rest.get_mut(at)) {
-            Some(entry) => entry,
-            None => first,
-        };
-        if let Some(old) = entry.filter(|old| old.number != number) {
-            cancel(ipc, old.timer);
-            *entry = None;
+        let ticks = Ticks::of(number);
+        let clock = now.0 as u32;
+        let left = ticks.left(clock);
+        if left == Some(0) && (self.pending.is_none() || !self.ticked) {
+            self.next_number = Some(ticks.after(clock).number());
+            return Some((TICK, 0));
         }
-        entry.get_or_insert(Ticks {
-            number,
-            timer: None,
-            due: tick,
-            closed: false,
-            used: 0,
-        })
+        if self.pending.is_none()
+            && timer.is_none()
+            && let Some(left) = left
+        {
+            *timer = ipc.timers.once(process, now, u64::from(left)).ok();
+        }
+        self.pending
     }
 }
 
-fn cancel(ipc: &mut Ipc<'_>, timer: Option<TimerId>) {
+pub(crate) fn cancel(ipc: &mut Ipc<'_>, timer: Option<TimerId>) {
     if let Some(timer) = timer {
         let _ = ipc.timers.cancel(timer);
     }

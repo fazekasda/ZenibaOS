@@ -66,6 +66,14 @@ impl Vm<'_> {
         self.waiting_frame(operation).is_some()
     }
 
+    /// Whether a result for `operation` goes to the frame on top, which takes
+    /// it before a call of [`Vm::interrupt`] starts. A wait below a call gets
+    /// its result only when that call has returned.
+    pub fn waits_on_top(&self, operation: u32) -> bool {
+        self.waiting_frame(operation)
+            .is_some_and(|n| n + 1 == self.depth)
+    }
+
     /// The frame that a result for `operation` goes to.
     fn waiting_frame(&self, operation: u32) -> Option<usize> {
         let frames = self.frames.get(..self.depth)?;

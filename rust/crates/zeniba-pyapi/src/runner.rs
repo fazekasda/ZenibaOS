@@ -19,7 +19,7 @@ use zeniba_py::{Clock, Error, Fault, Files, Frame, Host, Status, Value, Vm, obje
 
 use crate::app::DriveWait;
 use crate::badge::zeniba::Events;
-use crate::process::{ProcessState, Short, WAITS, Wait};
+use crate::process::{ProcessState, Short, WAITS, Wait, cancel};
 
 /// What stands in place of a traceback when a load is given up.
 const NO_ANSWER: &[u8] = b"OSError: the drive did not answer\n";
@@ -506,9 +506,8 @@ impl<'m, P: Platform> Runner<'m, P> {
         self.sleeping = [None; SLEEPS];
         self.cancel(timers);
         if let Some(host) = self.host() {
-            host.state.waits = [None; WAITS];
             let state = &mut host.state;
-            host.platform.ipc(|ipc, _| state.drop_ticks(ipc));
+            host.platform.ipc(|ipc, _| state.drop_waits(ipc));
         }
         self.stage = Stage::Exiting;
         true
@@ -648,10 +647,20 @@ impl<'m, P: Platform> Runner<'m, P> {
             return false;
         };
         let waits = host.state.waits;
-        if waits.iter().all(Option::is_none) && !host.state.has_closed() {
+        if waits.iter().all(Option::is_none) {
             return false;
         }
         let waited = waits.map(|wait| wait.filter(|wait| self.vm.waits_for(wait.operation())));
+        // The timers of the waits that have ended go.
+        let mut timers = [None; WAITS];
+        for ((old, new), timer) in waits.iter().zip(&waited).zip(&mut timers) {
+            if let (Some(Wait::Next { timer: of, .. }), None) = (old, new) {
+                *timer = *of;
+            }
+        }
+        // Only the frame on top goes on at once, and so takes its event before
+        // another wait can be given the same one.
+        let top = waited.map(|wait| wait.filter(|wait| self.vm.waits_on_top(wait.operation())));
         let id = self.id;
         let Some(host) = self.vm.host().as_any().downcast_mut::<ProcessHost<P>>() else {
             return false;
@@ -673,36 +682,54 @@ impl<'m, P: Platform> Runner<'m, P> {
         }
         let state = &mut host.state;
         host.platform.ipc(|ipc, now| {
-            state.drop_closed(ipc);
-            // A wait of a closed object ends, and its second part raises. Of
-            // the others only the newest can go on, so only it gets an event.
-            let mut newest = None;
-            for ((at, wait), over) in state.waits.iter_mut().enumerate().zip(&mut over) {
-                match *wait {
-                    Some(Wait::Next {
-                        operation,
-                        closed: true,
-                        ..
-                    }) => {
-                        *over = Value::int(0).map(|nothing| (operation, nothing));
-                        *wait = None;
-                    }
-                    Some(Wait::Next {
-                        operation, number, ..
-                    }) if newest.is_none_or(|(_, last, _)| operation > last) => {
-                        newest = Some((at, operation, number));
-                    }
-                    _ => {}
+            for timer in timers.into_iter().flatten() {
+                let _ = ipc.timers.cancel(timer);
+            }
+            // A wait of a closed object ends, and its second part raises.
+            for (wait, over) in state.waits.iter_mut().zip(&mut over) {
+                if let Some(Wait::Next {
+                    operation,
+                    closed: true,
+                    timer,
+                    ..
+                }) = *wait
+                {
+                    cancel(ipc, timer);
+                    *over = Value::int(0).map(|nothing| (operation, nothing));
+                    *wait = None;
                 }
             }
-            if let Some((at, operation, number)) = newest
-                && let Some((kind, button)) = state.next_event(ipc, id, now, number)
-                && let Some(over) = over.get_mut(at)
-                && let Some(wait) = state.waits.get_mut(at)
-            {
-                let code = i32::from(kind) << 8 | i32::from(button as u8);
-                *over = Value::int(code).map(|code| (operation, code));
-                *wait = None;
+            let Some(at) = top.iter().position(Option::is_some) else {
+                return;
+            };
+            let Some(Some(Wait::Next {
+                operation,
+                number,
+                mut timer,
+                closed: false,
+            })) = state.waits.get(at).copied()
+            else {
+                return;
+            };
+            let event = state.next_event(ipc, id, now, number, &mut timer);
+            let next = match event {
+                Some((kind, button)) => {
+                    cancel(ipc, timer);
+                    let code = i32::from(kind) << 8 | i32::from(button as u8);
+                    if let Some(over) = over.get_mut(at) {
+                        *over = Value::int(code).map(|code| (operation, code));
+                    }
+                    None
+                }
+                None => Some(Wait::Next {
+                    operation,
+                    number,
+                    timer,
+                    closed: false,
+                }),
+            };
+            if let Some(wait) = state.waits.get_mut(at) {
+                *wait = next;
             }
         });
         let mut served = false;

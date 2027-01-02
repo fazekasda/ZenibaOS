@@ -16,7 +16,7 @@ pub mod zeniba {
     use zeniba_py::{Error, Fault};
 
     use super::Value;
-    use crate::process::{NOTICE_TEXT, ProcessState, Short, TICK as TICK_KIND, Wait};
+    use crate::process::{EVERY_MAX, NOTICE_TEXT, ProcessState, Short, TICK as TICK_KIND, Wait};
 
     /// A button went down.
     #[py_const]
@@ -51,7 +51,7 @@ pub mod zeniba {
         mut py: Py,
         #[py(default = None)] every: Option<u32>,
     ) -> Result<NewHandle<Events>, Fault> {
-        if every == Some(0) {
+        if every.is_some_and(|every| every == 0 || every > EVERY_MAX) {
             return Err(py.raise(Error::InvalidArgument));
         }
         let every = every.unwrap_or(0);
@@ -69,6 +69,7 @@ pub mod zeniba {
             operation,
             number: this.number(),
             closed: false,
+            timer: None,
         });
         Ok(Waits::new(operation, (this,)))
     }
@@ -81,7 +82,10 @@ pub mod zeniba {
         let what = (kind != TICK).then_some(button);
         let event = py.value((kind, what))?;
         let kind = u16::try_from(kind).map_err(|_| Fault::Corrupt)?;
-        py.commit::<ProcessState>()?.taken(this.number(), kind);
+        if let Some(number) = py.ask_as::<ProcessState>()?.next_number(kind) {
+            py.renumber(&this, number)?;
+        }
+        py.commit::<ProcessState>()?.taken(kind);
         Ok(event)
     }
 

@@ -1453,3 +1453,54 @@ fn a_wait_for_events_that_ends_otherwise_takes_none() {
         assert_eq!(one.written(), "ended\n(1, 4)\n", "{end}");
     }
 }
+
+/// The program waits below a call that sleeps and then asks for itself: one
+/// press is the event of one of them.
+#[test]
+fn an_event_belongs_to_one_wait() {
+    let source = "import net, time, zeniba\na = zeniba.events()\nb = zeniba.events()\n\
+                  def f(x):\n    time.sleep_ms(50)\n    print('call', next(b))\n\
+                  net.add(f)\nprint('main', next(a))\n";
+    let mut one = One::new(source);
+    one.run(200);
+    let number = one.kept();
+    let id = one.runner.id();
+    assert!(one.runner.call(number, Value::NONE));
+    one.run(10);
+    let _ = one.ipc.lock().events.button(id, 4, true).unwrap();
+    one.run(300);
+    assert_eq!(one.written(), "call (1, 4)\n");
+    let _ = one.ipc.lock().events.button(id, 4, false).unwrap();
+    assert_eq!(one.end(), Turn::Finished(Ok(())));
+    assert_eq!(one.written(), "call (1, 4)\nmain (2, 4)\n");
+}
+
+/// Buttons and ticks take turns, so neither hides the other.
+#[test]
+fn edges_that_wait_do_not_hide_the_tick() {
+    let source = "import time, zeniba\ne = zeniba.events(every=10)\nnext(e)\ntime.sleep_ms(500)\n\
+                  print([next(e)[0] for _ in range(4)])\n";
+    let mut one = One::new(source);
+    one.run(200);
+    let id = one.runner.id();
+    for button in 0..4 {
+        let _ = one.ipc.lock().events.button(id, button, true).unwrap();
+    }
+    assert_eq!(one.end(), Turn::Finished(Ok(())));
+    assert_eq!(one.written(), "[1, 3, 1, 1]\n");
+}
+
+/// Iterators without `every` need no place, and many with it keep their own
+/// time.
+#[test]
+fn an_iterator_keeps_its_time_among_many() {
+    let source = "import time, zeniba\nfirst = zeniba.events(every=10000)\nnext(first)\n\
+                  loops = [zeniba.events(every=20000) for _ in range(9)]\n\
+                  for loop in loops:\n    next(loop)\n\
+                  print('made')\nprint(next(first))\n";
+    let mut one = One::new(source);
+    one.run(400);
+    assert_eq!(one.written(), "made\n");
+    one.run(100);
+    assert_eq!(one.written(), "made\n");
+}

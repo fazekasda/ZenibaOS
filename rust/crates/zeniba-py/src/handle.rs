@@ -634,6 +634,17 @@ impl<'p> Py<'p, '_, '_> {
         memoryview::new_shared(self.cx.heap, handle.block(), len)
     }
 
+    /// Gives an open handle another number, which the host from then on knows
+    /// the object by. For a host that keeps the state of an object in its
+    /// number.
+    pub fn renumber<T: PyClass>(
+        &mut self,
+        handle: &Handle<T>,
+        number: NonZeroU64,
+    ) -> Result<(), Fault> {
+        set_number(self.cx.heap, handle.value, number.get())
+    }
+
     /// A handle for an object that the host is about to open. `RuntimeError`
     /// if no module of this VM has the type.
     pub fn new_handle<T: PyClass>(&mut self) -> Result<NewHandle<T>, Fault> {
