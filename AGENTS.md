@@ -23,10 +23,10 @@ Work under `rust/`, the [all-Rust experiment](docs/rust-port-plan.md), uses `rus
 
 Every pull request needs two independent reviews before it is merged, also outside the delegated workflow below.
 
-- The two reviewers come from two different model families. For now the reviewers are Claude Opus 5.6 and GPT 6.2 Sol.
+- The two reviewers are two different agents. For now both are Claude Opus 5.6. OpenAI models do not review for now.
 - Neither reviewer is the author. Neither sees the other report before giving their own.
 - Both approve the same head commit. After a fix or a resolved conflict, both review the new head.
-- If one of the two models is not available, the pull request waits. Tell the maintainer and do not choose another model.
+- If the model is not available, the pull request waits. Tell the maintainer and do not choose another model.
 
 ## Delegated implementation
 
