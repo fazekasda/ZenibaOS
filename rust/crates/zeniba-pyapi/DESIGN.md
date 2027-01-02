@@ -212,6 +212,7 @@ The runner reads the number from the handle that the waiting frame keeps (`Vm::w
 - **A request** with an offer that a `recv` could not make for memory stays queued, offer and all, and the next `recv` gets it whole. **A reply** is taken from `zeniba-core` at once: when its wait ends without the value, what it offers is refused.
 - **`read` and `write`** move one piece of at most 512 bytes in a step, so a `read` may give fewer bytes than were written. `read` allocates its `bytes` before it waits and only fills them after, so it cannot fail once the bytes have left the stream.
 - **`READY`** for a reading end: bytes wait, or the writer has ended and this was not told yet.
+- **Test:** `peers/tests.rs` is a seeded model of two processes that make, send, drop, time out, reply, end and collect, which after each step checks that the ends and the pool pages of `zeniba-core` are those of the model.
 
 ## Apps
 
