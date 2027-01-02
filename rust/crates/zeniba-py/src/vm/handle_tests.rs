@@ -250,6 +250,40 @@ mod sample {
         Some(outcome)
     }
 
+    /// A wait and an iterator whose second parts take an `int`.
+    #[py_method(File, name = "readinto", finish = count_done)]
+    pub fn count(py: Py, this: Handle<File>) -> Result<Waits<(Handle<File>,)>, Fault> {
+        let host = py.commit::<Board>()?;
+        host.started += 1;
+        Ok(Waits::new(host.started, (this,)))
+    }
+
+    #[py_finish]
+    pub fn count_done(_py: Py, outcome: i32, _this: Handle<File>) -> Option<Value> {
+        Value::int(outcome)
+    }
+
+    #[py_class(kind = 5, name = "dict")]
+    pub struct Numbers;
+
+    #[py_fn(name = "bool")]
+    pub fn numbers(mut py: Py) -> Result<NewHandle<Numbers>, Fault> {
+        let handle = py.new_handle::<Numbers>()?;
+        py.commit_open(handle, (), |host: &mut Board, ()| host.open())
+    }
+
+    #[py_method(Numbers, name = "__next__", finish = number_done)]
+    pub fn number_next(py: Py, this: Handle<Numbers>) -> Result<Waits<(Handle<Numbers>,)>, Fault> {
+        let host = py.commit::<Board>()?;
+        host.started += 1;
+        Ok(Waits::new(host.started, (this,)))
+    }
+
+    #[py_finish]
+    pub fn number_done(_py: Py, outcome: i32, _this: Handle<Numbers>) -> Option<Value> {
+        Value::int(outcome)
+    }
+
     /// No iterator: a function may have this name.
     #[py_fn(name = "__next__")]
     pub fn lone_next() -> Option<i32> {
@@ -1422,7 +1456,7 @@ fn the_stub_of_an_iterator_says_what_it_gives() {
             "{class}"
         );
     }
-    assert_eq!(sample::STUB.matches("def __iter__").count(), 3);
+    assert_eq!(sample::STUB.matches("def __iter__").count(), 4);
     assert!(sample::STUB.contains("def __next__() -> int | None:"));
 }
 
@@ -1541,5 +1575,37 @@ print('item')
             assert_eq!(run(vm), Status::Corrupt);
         });
         assert_eq!(written, "5\n");
+    }
+}
+
+/// The host ends the wait of a handle that a callback has closed with `None`,
+/// which is no `int`.
+#[test]
+fn a_closed_handle_raises_whatever_ends_the_wait() {
+    for wait in [
+        "h = sample.open()\n    h.readinto()",
+        "h = sample.bool()\n    for x in h:\n        print(x)",
+    ] {
+        let source = std::format!(
+            "
+import sample
+def close():
+    h.close()
+sample.set(close)
+try:
+    {wait}
+except OSError:
+    print('OSError')
+"
+        );
+        let (_, written) = sourced_in(32 * 1024, &source, |vm, run| {
+            assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+            let function = vm.callback(16).unwrap();
+            assert!(vm.interrupt(function, &[]));
+            assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+            assert!(vm.deliver(1, Value::NONE));
+            assert_eq!(run(vm), Status::Finished, "{:?}", vm.error());
+        });
+        assert_eq!(written, "OSError\n");
     }
 }
