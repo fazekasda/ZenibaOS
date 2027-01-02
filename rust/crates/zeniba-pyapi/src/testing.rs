@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::vec;
 
 use zeniba_core::{
-    BufferId, Generations, Ipc, MESSAGE, PAGE, ProcessId, RequestId, RequestValues, STREAM_MIN, Slot,
-    StreamEnd, StreamId, SubscriptionId, TOPIC_VALUE, TOPICS, Target, Time, TimerId, Token,
+    BufferId, Generations, Ipc, MESSAGE, PAGE, ProcessId, RequestId, RequestValues, STREAM_MIN,
+    Slot, StreamEnd, StreamId, SubscriptionId, TOPIC_VALUE, TOPICS, Target, Time, TimerId, Token,
     TopicValues,
 };
 
