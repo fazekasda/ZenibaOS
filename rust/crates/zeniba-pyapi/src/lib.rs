@@ -20,8 +20,10 @@ pub use zeniba_macros::py_module;
 pub mod app;
 pub mod badge;
 pub mod owner;
+mod peers;
 pub mod process;
 pub mod runner;
+pub mod talk;
 #[cfg(test)]
 mod testing;
 
@@ -37,7 +39,7 @@ macro_rules! modules {
     };
 }
 
-modules!(badge::zeniba);
+modules!(badge::zeniba, talk::ipc);
 
 #[cfg(test)]
 mod tests;

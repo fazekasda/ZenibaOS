@@ -146,6 +146,8 @@ impl Platform for Board {
         assert_eq!(self.open.len() + 1, before, "closed once");
     }
 
+    fn wake(&mut self, _: zeniba_core::WakeSet) {}
+
     fn ticks_us(&mut self) -> u64 {
         self.now_us += self.ticks_step;
         self.now_us
@@ -1786,6 +1788,25 @@ fn a_bad_interval_says_what_is_wrong() {
     assert_eq!(one.end(), Turn::Finished(Ok(())));
     let line = "every must be 1 to 8388607\n";
     assert_eq!(one.written(), std::format!("{line}{line}"));
+}
+
+/// As [`a_tick_comes_after_a_pause_of_weeks`], with a button that goes first.
+#[test]
+fn a_button_does_not_hide_the_tick_of_a_pause_of_weeks() {
+    let source = "import zeniba\ne = zeniba.events(every=100)\nfor _ in range(4):\n    \
+                  print(next(e)[0])\n";
+    let mut one = One::new(source);
+    let mut asleep = false;
+    one.owned_until(&mut asleep, 20);
+    assert!(asleep);
+    one.now += 25 * 86_400_000;
+    let id = one.runner.id();
+    for down in [true, false] {
+        let _ = one.ipc.lock().events.button(id, 0, down).unwrap();
+    }
+    let end = one.now + 1000;
+    one.owned_until(&mut asleep, end);
+    assert_eq!(one.written(), "3\n1\n3\n2\n");
 }
 
 #[test]

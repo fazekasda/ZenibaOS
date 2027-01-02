@@ -339,3 +339,39 @@ fn writes_a_stub() {
     assert!(stub.contains("def open(path: str, /) -> file:\n"));
     assert!(stub.contains("def start(server: file, /) -> object:\n"));
 }
+
+/// A stub that names `module.Thing` without an import of `module` tells a
+/// checker nothing.
+#[test]
+fn a_stub_imports_what_it_names() {
+    for (module, stub) in crate::STUBS {
+        // Docstrings talk of other modules without naming a type.
+        let code = || stub.split("\"\"\"").step_by(2).flat_map(str::lines);
+        let imported: std::vec::Vec<&str> = code()
+            .filter_map(|line| {
+                let words: std::vec::Vec<&str> = line.split_whitespace().collect();
+                match words.as_slice() {
+                    ["import", name] => Some(*name),
+                    ["from", _, "import", .., name] => Some(*name),
+                    _ => None,
+                }
+            })
+            .collect();
+        for line in code().filter(|line| !line.starts_with("from ")) {
+            let parts: std::vec::Vec<&str> = line.split('.').collect();
+            for pair in parts.windows(2) {
+                let [before, after] = pair else { continue };
+                let name = before
+                    .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or_default();
+                if name.starts_with(char::is_alphabetic) && after.starts_with(char::is_alphabetic) {
+                    assert!(
+                        imported.contains(&name),
+                        "{module}: no import of {name}: {line}"
+                    );
+                }
+            }
+        }
+    }
+}

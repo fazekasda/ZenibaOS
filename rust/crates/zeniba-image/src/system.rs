@@ -236,6 +236,10 @@ impl Platform for Badge {
     fn app_name(&self) -> &str {
         self.folder
     }
+
+    fn wake(&mut self, set: WakeSet) {
+        wake(set);
+    }
 }
 
 // --- Between the tasks ---

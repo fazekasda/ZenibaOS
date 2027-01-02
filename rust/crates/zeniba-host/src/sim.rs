@@ -164,6 +164,8 @@ struct Shared {
     log: Log,
     /// The time of the last notice that was shown.
     noticed: Arc<Mutex<Noticed>>,
+    /// What calls of the modules have woken.
+    woken: Arc<Mutex<WakeSet>>,
     /// A system page covers the screen, so notices wait.
     covered: Arc<AtomicBool>,
 }
@@ -208,6 +210,12 @@ impl Platform for Machine {
     }
 
     fn close_handle(&mut self, _: u16, _: NonZeroU64) {}
+
+    fn wake(&mut self, wake: WakeSet) {
+        let woken = self.shared.woken.lock();
+        let mut woken = woken.unwrap_or_else(PoisonError::into_inner);
+        *woken = woken.union(wake);
+    }
 
     fn ticks_us(&mut self) -> u64 {
         self.shared.now().0.saturating_mul(1000)
@@ -326,6 +334,7 @@ impl Sim {
             now: Arc::default(),
             log: Log::default(),
             noticed: Arc::default(),
+            woken: Arc::new(Mutex::new(WakeSet::EMPTY)),
             covered: Arc::default(),
         };
         let mut sim = Self {
@@ -534,6 +543,15 @@ impl Sim {
         }
         let turn = process.runner.slice(FUEL);
         process.ran |= process.runner.ran();
+        let woken = self.shared.woken.lock();
+        let woken = core::mem::replace(
+            &mut *woken.unwrap_or_else(PoisonError::into_inner),
+            WakeSet::EMPTY,
+        );
+        self.wake(woken);
+        let Some(process) = self.find(id) else {
+            return;
+        };
         match turn {
             Turn::Failing(_) => process.ending = true,
             // An `on_exit` that waits is still ending.

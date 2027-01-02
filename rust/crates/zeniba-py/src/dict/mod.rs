@@ -45,7 +45,7 @@ const ZERO: u32 = 1;
 const COPY: u32 = 2;
 const PAD: u32 = 3;
 
-const ENTRY_WORDS: usize = 3;
+pub(crate) const ENTRY_WORDS: usize = 3;
 /// Blocks of up to this many entries are searched in order and have no index.
 const LINEAR_MAX: usize = 8;
 const MIN_ENTRIES: usize = 4;

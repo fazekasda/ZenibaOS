@@ -11,7 +11,7 @@ use core::any::Any;
 use core::num::NonZeroU64;
 
 use zeniba_core::supervisor::{Cause, Slice};
-use zeniba_core::{Ipc, ProcessId, Slot, Time, TimerId};
+use zeniba_core::{Ipc, ProcessId, Slot, Time, TimerId, WakeSet};
 use zeniba_py::compile::parser::Input;
 use zeniba_py::handle::PyClass;
 use zeniba_py::module::ModuleList;
@@ -19,7 +19,9 @@ use zeniba_py::{Clock, Error, Fault, Files, Frame, Host, Status, Value, Vm, obje
 
 use crate::app::DriveWait;
 use crate::badge::zeniba::Events;
+use crate::peers::{Outcome, abandon};
 use crate::process::{ProcessState, Short, WAITS, Wait, cancel};
+use crate::talk::ipc::{Call as CallHandle, Service, Subscription};
 
 /// What stands in place of a traceback when a load is given up.
 const NO_ANSWER: &[u8] = b"OSError: the drive did not answer\n";
@@ -56,6 +58,8 @@ pub trait Platform: Any + Send {
     /// unlocks. Everyone waits meanwhile, so `with` is short: `DESIGN.md` says
     /// how short.
     fn ipc<R>(&mut self, with: impl FnOnce(&mut Ipc<'_>, Time) -> R) -> R;
+    /// Wakes the processes that a call of this one has given something to do.
+    fn wake(&mut self, wake: WakeSet);
     /// The folder name of the app of this process.
     fn app_name(&self) -> &str {
         ""
@@ -148,6 +152,9 @@ impl<P: Platform> Host for ProcessHost<P> {
         match kind {
             // The runner sees that its number has become 0.
             <Events as PyClass>::KIND => {}
+            <Service as PyClass>::KIND
+            | <CallHandle as PyClass>::KIND
+            | <Subscription as PyClass>::KIND => self.state.close_peer(number),
             _ => self.platform.close_handle(kind, number),
         }
     }
@@ -512,9 +519,10 @@ impl<'m, P: Platform> Runner<'m, P> {
             .map(|sleep| sleep.and_then(|(_, timer)| timer));
         self.sleeping = [None; SLEEPS];
         self.cancel(timers);
+        let id = self.id;
         if let Some(host) = self.host() {
             let state = &mut host.state;
-            host.platform.ipc(|ipc, _| state.drop_waits(ipc));
+            host.platform.ipc(|ipc, _| state.drop_waits(ipc, id));
         }
         self.stage = Stage::Exiting;
         true
@@ -654,20 +662,22 @@ impl<'m, P: Platform> Runner<'m, P> {
             return false;
         };
         let waits = host.state.waits;
-        if waits.iter().all(Option::is_none) {
+        let peers = &host.state.peers;
+        if waits.iter().all(Option::is_none) && !peers.untidy() && !peers.made() {
             return false;
         }
         let waited = waits.map(|wait| wait.filter(|wait| self.vm.waits_for(wait.operation())));
-        // The timers of the waits that have ended go.
-        let mut timers = [None; WAITS];
-        for ((old, new), timer) in waits.iter().zip(&waited).zip(&mut timers) {
-            if let (Some(Wait::Next { timer: of, .. }), None) = (old, new) {
-                *timer = of.map(|(timer, _)| timer);
+        // What the waits that have ended leave behind.
+        let mut ended = [None; WAITS];
+        for ((old, new), ended) in waits.iter().zip(&waited).zip(&mut ended) {
+            if new.is_none() {
+                *ended = *old;
             }
         }
-        // Only the frame on top goes on at once, and so takes its event before
-        // another wait can be given the same one.
-        let top = waited.map(|wait| wait.filter(|wait| self.vm.waits_on_top(wait.operation())));
+        // Only the frame on top goes on at once, and so takes what it receives
+        // before another wait can be given the same.
+        let top =
+            waited.map(|wait| wait.is_some_and(|wait| self.vm.waits_on_top(wait.operation())));
         // The number of the object of each wait, as it is now.
         let numbers =
             waited.map(|wait| NonZeroU64::new(self.vm.waiting_handle(wait?.operation())?));
@@ -691,50 +701,68 @@ impl<'m, P: Platform> Runner<'m, P> {
             }
         }
         let state = &mut host.state;
-        host.platform.ipc(|ipc, now| {
-            for timer in timers.into_iter().flatten() {
-                let _ = ipc.timers.cancel(timer);
-            }
-            // A wait of a closed object ends, and its second part raises.
-            for ((wait, over), number) in state.waits.iter_mut().zip(&mut over).zip(numbers) {
-                if let Some(Wait::Next { operation, timer }) = *wait
-                    && number.is_none()
-                {
-                    cancel(ipc, timer.map(|(timer, _)| timer));
-                    *over = Value::int(0).map(|nothing| (operation, nothing));
-                    *wait = None;
+        let wake = host.platform.ipc(|ipc, now| {
+            let mut wake = WakeSet::EMPTY;
+            // Before a name or a subscription that it came through goes.
+            state.peers.commit(ipc, id, now);
+            for wait in ended.into_iter().flatten() {
+                match wait {
+                    Wait::Next { timer, .. } => cancel(ipc, timer.map(|(timer, _)| timer)),
+                    Wait::Ipc { ask, timer, .. } => abandon(ipc, id, &ask, timer),
+                    Wait::Notify { .. } => {}
                 }
             }
-            let Some(at) = top.iter().position(Option::is_some) else {
-                return;
-            };
-            let number = numbers.get(at).copied().flatten();
-            let (
-                Some(Some(Wait::Next {
-                    operation,
-                    mut timer,
-                })),
-                Some(number),
-            ) = (state.waits.get(at).copied(), number)
-            else {
-                return;
-            };
-            let event = state.next_event(ipc, id, now, number, &mut timer);
-            let next = match event {
-                Some((kind, button)) => {
-                    cancel(ipc, timer.map(|(timer, _)| timer));
-                    let code = i32::from(kind) << 8 | i32::from(button as u8);
-                    if let Some(over) = over.get_mut(at) {
-                        *over = Value::int(code).map(|code| (operation, code));
+            wake = wake.union(state.peers.tidy(ipc, id));
+            for (((at, over), top), number) in (0..WAITS).zip(&mut over).zip(top).zip(numbers) {
+                let Some(Some(mut wait)) = state.waits.get(at).copied() else {
+                    continue;
+                };
+                let outcome = match &mut wait {
+                    // A wait of a closed object ends, and its second part
+                    // raises.
+                    Wait::Next { timer, .. } if number.is_none() => {
+                        cancel(ipc, timer.map(|(timer, _)| timer));
+                        Value::int(0)
                     }
-                    None
+                    Wait::Ipc {
+                        closed: true,
+                        timer,
+                        ..
+                    } => {
+                        cancel(ipc, *timer);
+                        Value::int(0)
+                    }
+                    Wait::Next { timer, watched, .. } if top => {
+                        let event = number.and_then(|number| {
+                            state.next_event(ipc, id, now, number, watched, timer)
+                        });
+                        event.and_then(|(kind, what)| {
+                            cancel(ipc, timer.map(|(timer, _)| timer));
+                            Value::int(i32::from(kind) << 8 | i32::from(what as u8))
+                        })
+                    }
+                    Wait::Ipc { ask, timer, .. } => {
+                        let served = state.peers.serve(ipc, id, now, ask, timer, top, &mut wake);
+                        served.and_then(|outcome| {
+                            cancel(ipc, *timer);
+                            match outcome {
+                                Outcome::Code(code) => Value::int(code),
+                                Outcome::Bool(value) => Some(Value::bool(value)),
+                            }
+                        })
+                    }
+                    Wait::Next { .. } | Wait::Notify { .. } => None,
+                };
+                if let Some(entry) = state.waits.get_mut(at) {
+                    *over = outcome.map(|outcome| (wait.operation(), outcome));
+                    *entry = outcome.is_none().then_some(wait);
                 }
-                None => Some(Wait::Next { operation, timer }),
-            };
-            if let Some(wait) = state.waits.get_mut(at) {
-                *wait = next;
             }
+            wake
         });
+        if wake != WakeSet::EMPTY {
+            host.platform.wake(wake);
+        }
         let mut served = false;
         for (operation, value) in over.into_iter().flatten() {
             served |= self.vm.deliver(operation, value);

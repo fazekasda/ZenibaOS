@@ -27,7 +27,7 @@ use crate::int;
 use crate::names::{self, find_static};
 use crate::object;
 use crate::string::{self, Text, alloc_text, new_bytes, str_bytes};
-use crate::{Context, Error, Fault, Host, Value, bytearray, float, memoryview, ops};
+use crate::{Context, Error, Fault, Host, Value, bytearray, float, memoryview, ops, seq};
 
 /// The most parameters of a function, without a rest.
 pub const MAX_PARAMS: usize = 12;
@@ -780,6 +780,40 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         Self { cx }
     }
 
+    /// The text of an argument that is `longest` bytes at most, `None` for a
+    /// longer one, of which nothing is read: it is measured before `bytes` are
+    /// asked whether they are a text, and `UnicodeError` if they are not.
+    pub fn short_str(&mut self, text: Head, longest: usize) -> Result<Option<&str>, Fault> {
+        let (Some(Text::Str(all)) | Some(Text::Bytes(all))) = string::text(self.cx.heap, text.0)?
+        else {
+            return Err(Fault::Corrupt);
+        };
+        if all.len() > longest {
+            return Ok(None);
+        }
+        if core::str::from_utf8(all).is_err() {
+            return Err(self.raise(Error::Raised(object::UNICODE_ERROR)));
+        }
+        Str(text.0).get(self.cx.heap).map(Some)
+    }
+
+    /// A tuple of the items that `value` has now, of which there are `N` at
+    /// most. `TypeError` unless it is a `list` or `tuple`.
+    pub fn tuple_of<const N: usize>(&mut self, value: Value) -> Result<Value, Fault> {
+        let mut items = [Value::NONE; N];
+        let length = self.sequence(value)?.min(N);
+        let items = items.get_mut(..length).ok_or(Fault::Corrupt)?;
+        for (at, item) in items.iter_mut().enumerate() {
+            *item = self.item(value, at)?;
+        }
+        if items.is_empty() {
+            return Ok(Value::EMPTY_TUPLE);
+        }
+        let tuple = self.cx.heap.alloc_filling(Kind::Tuple, items.len())?;
+        self.cx.heap.fill(tuple, items)?;
+        Ok(tuple)
+    }
+
     /// The text of an argument. While it is borrowed, nothing can be made.
     pub fn str(&self, text: Str) -> Result<&str, Fault> {
         text.get(self.cx.heap)
@@ -942,6 +976,23 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
                 Err(cx.raise(error))
             }
         }
+    }
+
+    /// The length of a `list` or `tuple`, `TypeError` for anything else.
+    pub fn sequence(&mut self, value: Value) -> Result<usize, Fault> {
+        match seq::items(self.cx.heap, value)? {
+            Some((_, length)) => Ok(length),
+            None => Err(self.cx.raise(Error::WrongArgumentType)),
+        }
+    }
+
+    /// The item at `at` of a `list` or `tuple`.
+    pub fn item(&mut self, value: Value, at: usize) -> Result<Value, Fault> {
+        let item = match seq::items(self.cx.heap, value)? {
+            Some((block, length)) if at < length => self.cx.heap.values(block)?.get(at),
+            _ => None,
+        };
+        item.ok_or_else(|| self.cx.raise(Error::Raised(object::INDEX_ERROR)))
     }
 
     /// Forgets a kept function, if the number is still that of one.

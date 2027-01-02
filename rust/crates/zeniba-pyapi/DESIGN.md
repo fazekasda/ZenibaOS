@@ -155,6 +155,7 @@ What the next tasks use:
 | The object's number, in its handle | `every` and when the next tick is due. 0 once it is closed |
 | An entry of `waits` | The operation, and the timer |
 | That timer | A wake-up, with the due time it was set for. Once fired it is dropped, and its tick is due |
+
 The runner reads the number from the handle that the waiting frame keeps (`Vm::waiting_handle`), so one object is never taken for another.
 
 | What happens | Number | Entry | Timer |
@@ -171,6 +172,22 @@ The runner reads the number from the handle that the waiting frame keeps (`Vm::w
 | `Runner::exit` | | All removed | Cancelled |
 
 - **`on_exit`** is a kept function. `Runner::exit` starts it and cancels the ticks first.
+
+## The module `ipc`
+
+`talk` is the module and `peers` is what the runner serves for it: services, requests, topics and subscriptions of `zeniba-core`. Streams, buffers, offers and grants are not there yet.
+
+- **Every call waits for the runner**, also `serve` and `publish`, which `Ipc` answers at once. So all access to `Ipc` is in `Runner::serve`, and the lock is not held while the program runs.
+- **Values** go as the codec of `zeniba-core` writes them, 512 bytes at most: `None`, `bool`, `int`, `float`, `str`, `bytes`, `list`, `tuple` (which arrives as a list) and `dict` with `str` keys, 8 deep.
+- **Errors** are `ipc.Timeout` (110), `ipc.PeerGone` (104), `ipc.Busy` (16) and `ipc.Missing` (2), which are kinds of `OSError`. A limit of `zeniba-core` is `OSError(105)`, and a name or value that it refuses `ValueError`.
+- **Nothing is lost.** A `recv` only looks at a request or a value of a topic and leaves it in `zeniba-core`. `Peers` takes it there at the next look of the runner, once the second part has made the value. A `recv` that raises `MemoryError`, or whose wait ends otherwise, so leaves it as it was, and also what answers a request. A request whose time runs out meanwhile is over, and its `reply` says `False`. Only the wait on top looks. Two things are taken at once and can be lost: a reply, which no other call could get, and the `PeerGone` of a subscription.
+- **A request** is refused or sent at once, and its reply is awaited for `timeout_ms`, 2,000 by default. A wait that ends otherwise cancels it. `reply` says `False` for one that has ended. A process keeps the ids of 8 requests that it has not answered: when there are more, one that can no longer be answered goes first, else the oldest.
+- **`watch`.** `events(every, watch)` takes up to 8 services and subscriptions, which the handle keeps. `READY` is a level: it comes again while something waits. A closed object gives it once. It promises nothing, as a request can end before it is taken, so a loop takes with `timeout_ms=0`, which raises `ipc.Timeout` and does not wait.
+- **Time.** What is there when the runner checks the wait is given, also after `timeout_ms`; `ipc.Timeout` comes only when nothing is there. So a `recv` that a callback held up past its time gives what has come meanwhile.
+- **`watch` is copied** by `events()`, so a later change of the list does nothing, and `READY` names the object that was looked at.
+- **One walk** looks at 1,024 entries of dictionaries at most, deleted ones included, as it is one step, and refuses with `ValueError` what has more. The 1,024 are those of the whole value: every dictionary in it uses them, one that is there twice uses its own twice. Deleted entries keep their places until the dictionary grows, so one with few keys can meet the limit. `dict(d)` or `d.copy()` makes one without the old places.
+- **Turns.** Buttons take turns with the rest, where the tick and the watched objects go round, so one busy client hides none of them.
+- **Wake-ups.** What a call does for another process goes to `Platform::wake`, and the wake set of `close_all` is the owner's to pass on.
 
 ## Apps
 
