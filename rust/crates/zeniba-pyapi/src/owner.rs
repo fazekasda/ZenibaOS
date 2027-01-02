@@ -65,6 +65,8 @@ struct Held<'m, P> {
     over: bool,
     /// From then on it gets no turn: the time of `Order::Exit`.
     until: Option<Time>,
+    /// It has run a Python instruction.
+    ran: bool,
 }
 
 impl<P: Platform> Held<'_, P> {
@@ -103,6 +105,7 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
             ending: false,
             over: false,
             until: None,
+            ran: false,
         });
         Ok(())
     }
@@ -115,6 +118,12 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
     /// The process of `id`, to call into it. [`Self::wake`] it then.
     pub fn runner(&mut self, id: ProcessId) -> Option<&mut Runner<'m, P>> {
         self.held_mut(id).map(|held| &mut held.runner)
+    }
+
+    /// Whether the process of `id` has run a Python instruction.
+    pub fn has_run(&self, id: ProcessId) -> bool {
+        let mut held = self.held.iter().flatten();
+        held.any(|held| held.runner.id() == id && held.ran)
     }
 
     /// Carries out an order about one of the processes. Other orders change
@@ -217,6 +226,7 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
             || shared.clock_us(),
             |units| {
                 let turn = runner.slice(units);
+                held.ran |= runner.ran();
                 alive |= turn == Turn::Ran(Slice::Alive);
                 match turn {
                     Turn::Ran(_) if runner.used_its_fuel() => ControlFlow::Continue(()),

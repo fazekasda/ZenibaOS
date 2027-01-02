@@ -1,11 +1,11 @@
 //! An app with both of its programs on the computer, as the badge runs them:
-//! the supervisor, one [`Ipc`] behind a lock and a [`Runner`] for each
-//! process.
+//! the supervisor, one [`Ipc`] behind a lock and the two [`Owner`]s of the
+//! processes.
 //!
-//! Time is virtual. It goes on by 1 ms while a process computes and jumps to
-//! the next deadline when all wait, so a run is fast and always the same. Each
-//! output line starts with the process that wrote it, and lines of `system:`
-//! say what the supervisor did.
+//! Time is virtual. It goes on by [`STEP_US`] each time an owner reads its
+//! clock and jumps to the next deadline when all wait, so a run is fast and
+//! the same on every computer. Each output line starts with the process that
+//! wrote it, and lines of `system:` say what the supervisor did.
 //!
 //! The memory of the processes is never given back: this is for tests and for
 //! a tool that ends.
@@ -19,7 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use zeniba_core::input::AppButton;
-use zeniba_core::supervisor::{App, Order, Orders, Place, Starter, State, Supervisor};
+use zeniba_core::supervisor::{App, Cause, Order, Orders, Place, Starter, State, Supervisor};
+use zeniba_core::turns;
 use zeniba_core::{
     Ipc, MESSAGE, POOL, ProcessId, RequestValues, Slot, TOPIC_VALUE, TOPICS, Time, TopicValues,
     WakeSet,
@@ -27,8 +28,9 @@ use zeniba_core::{
 use zeniba_py::{Answer, Files, Frame, Stat, Value};
 use zeniba_pyapi::MODULES;
 use zeniba_pyapi::app::{AppFiles, Found, Probe, Probed, ROOT};
+use zeniba_pyapi::owner::{self, Did, Owner, Report, To};
 use zeniba_pyapi::process::ProcessState;
-use zeniba_pyapi::runner::{Platform, ProcessHost, Program, Runner, Turn};
+use zeniba_pyapi::runner::{Platform, ProcessHost, Program, Runner};
 
 use crate::files::DiskFiles;
 
@@ -38,8 +40,9 @@ const LIMIT_MS: u64 = 60_000;
 const NOTICE_MS: u64 = 10_000;
 /// How long a notice waits for a page to close, as `zeniba-ui`.
 const NOTICE_WAIT_MS: u64 = 60_000;
-/// Fuel of one slice.
-const FUEL: u32 = 1000;
+/// What passes between two readings of the clock of an owner, which takes it
+/// for the time of a chunk of fuel.
+const STEP_US: u64 = 100;
 /// What the arenas of the apps may take together, the plan's table of PSRAM.
 const APPS_KB: u32 = 4096;
 const STACK_VALUES: usize = 1024;
@@ -156,12 +159,12 @@ impl Files for Drive {
     }
 }
 
-/// What the processes share with their owner.
+/// What the processes share with the system.
 #[derive(Clone)]
-struct Shared {
+struct World {
     ipc: Arc<Mutex<Ipc<'static>>>,
-    /// Virtual ms since the start.
-    now: Arc<AtomicU64>,
+    /// Virtual µs since the start.
+    now_us: Arc<AtomicU64>,
     log: Log,
     /// The time of the last notice that was shown.
     noticed: Arc<Mutex<Noticed>>,
@@ -171,9 +174,13 @@ struct Shared {
     covered: Arc<AtomicBool>,
 }
 
-impl Shared {
+impl World {
+    fn now_us(&self) -> u64 {
+        self.now_us.load(Ordering::Relaxed)
+    }
+
     fn now(&self) -> Time {
-        Time(self.now.load(Ordering::Relaxed))
+        Time(self.now_us() / 1000)
     }
 
     fn ipc<R>(&self, with: impl FnOnce(&mut Ipc<'static>) -> R) -> R {
@@ -181,10 +188,23 @@ impl Shared {
     }
 }
 
+/// The clock of the owners. Reading it is what lets time pass.
+struct Clock(World);
+
+impl owner::Shared for Clock {
+    fn clock_us(&mut self) -> u64 {
+        self.0.now_us.fetch_add(STEP_US, Ordering::Relaxed) + STEP_US
+    }
+
+    fn others_wait(&mut self) -> bool {
+        false
+    }
+}
+
 /// The system of one process.
 struct Machine {
     name: &'static str,
-    shared: Shared,
+    world: World,
     files: AppFiles<Drive>,
     /// The folder of the app.
     app: String,
@@ -195,7 +215,7 @@ struct Machine {
 impl Machine {
     fn end_line(&mut self) {
         let text = String::from_utf8_lossy(&self.line).into_owned();
-        self.shared.log.line(self.name, &text);
+        self.world.log.line(self.name, &text);
         self.line.clear();
     }
 }
@@ -213,22 +233,22 @@ impl Platform for Machine {
     fn close_handle(&mut self, _: u16, _: NonZeroU64) {}
 
     fn wake(&mut self, wake: WakeSet) {
-        let woken = self.shared.woken.lock();
+        let woken = self.world.woken.lock();
         let mut woken = woken.unwrap_or_else(PoisonError::into_inner);
         *woken = woken.union(wake);
     }
 
     fn ticks_us(&mut self) -> u64 {
-        self.shared.now().0.saturating_mul(1000)
+        self.world.now_us()
     }
 
     fn unix_ns(&mut self) -> u64 {
-        EPOCH_NS.saturating_add(self.shared.now().0.saturating_mul(1_000_000))
+        EPOCH_NS.saturating_add(self.world.now().0.saturating_mul(1_000_000))
     }
 
     fn ipc<R>(&mut self, with: impl FnOnce(&mut Ipc<'_>, Time) -> R) -> R {
-        let now = self.shared.now();
-        self.shared.ipc(|ipc| with(ipc, now))
+        let now = self.world.now();
+        self.world.ipc(|ipc| with(ipc, now))
     }
 
     fn files(&mut self) -> Option<&mut dyn Files> {
@@ -240,9 +260,9 @@ impl Platform for Machine {
     }
 
     fn notify(&mut self, title: &str, text: &str) -> bool {
-        let now = self.shared.now();
-        let covered = self.shared.covered.load(Ordering::Relaxed);
-        let noticed = self.shared.noticed.lock();
+        let now = self.world.now();
+        let covered = self.world.covered.load(Ordering::Relaxed);
+        let noticed = self.world.noticed.lock();
         let mut noticed = noticed.unwrap_or_else(PoisonError::into_inner);
         // As `zeniba-ui`: each background slot has its own time, and one
         // notice of it waits at most.
@@ -256,7 +276,7 @@ impl Platform for Machine {
         }
         *last = Some((now, covered));
         let line = format!("notice from {}: {title}: {text}", self.app);
-        self.shared.log.line("system", &line);
+        self.world.log.line("system", &line);
         true
     }
 }
@@ -265,24 +285,24 @@ impl Platform for Machine {
 /// to wait.
 type Noticed = [Option<(Time, bool)>; 2];
 
-/// A process with what its owner keeps of it. It gets slices as `Owner` of
-/// `zeniba-pyapi` gives them: one that waits only when something wakes it.
-struct Process {
-    runner: Runner<'static, Machine>,
-    /// It has something to do.
-    ready: bool,
-    paused: bool,
-    /// It writes its traceback or runs `on_exit`, which no pause stops.
-    ending: bool,
-    /// It has run a Python instruction.
-    ran: bool,
+/// What the system does with the screen. `draw` adds the frame that it keeps
+/// for the foreground app, and the id of the process that draws.
+#[derive(Default)]
+struct Screen {
+    /// The error page of a failed program is up.
+    error_page: bool,
+    /// The process that a system page covers.
+    paused: Option<ProcessId>,
 }
 
-impl Process {
-    fn runs(&self) -> bool {
-        self.ready && (!self.paused || self.ending)
+impl Screen {
+    fn covers(&self, id: ProcessId) -> bool {
+        self.paused == Some(id)
     }
 }
+
+/// The processes of one core.
+type Core = Owner<'static, Machine, 2>;
 
 fn name(slot: Slot) -> &'static str {
     match slot {
@@ -305,11 +325,12 @@ pub struct Run {
 
 /// The app of one folder and its processes.
 pub struct Sim {
-    shared: Shared,
+    world: World,
     supervisor: Supervisor,
-    /// The error page of a failed program is up.
-    error_page: bool,
-    processes: Vec<Process>,
+    screen: Screen,
+    /// The owner of the foreground program, and that of the background ones.
+    front: Core,
+    back: Core,
     apps: PathBuf,
     folder: String,
     found: Found,
@@ -330,19 +351,20 @@ impl Sim {
         };
         let requests: &mut RequestValues = Box::leak(Box::new([[0; MESSAGE]; 16]));
         let topics: &mut TopicValues = Box::leak(Box::new([[0; TOPIC_VALUE]; TOPICS]));
-        let shared = Shared {
+        let world = World {
             ipc: Arc::new(Mutex::new(Ipc::new(requests, topics, leak(0, POOL)))),
-            now: Arc::default(),
+            now_us: Arc::default(),
             log: Log::default(),
             noticed: Arc::default(),
             woken: Arc::new(Mutex::new(WakeSet::EMPTY)),
             covered: Arc::default(),
         };
         let mut sim = Self {
-            shared,
+            world,
             supervisor: Supervisor::new(APPS_KB),
-            error_page: false,
-            processes: Vec::new(),
+            screen: Screen::default(),
+            front: Owner::new(),
+            back: Owner::new(),
             apps: apps.to_owned(),
             folder: name.to_owned(),
             found,
@@ -355,11 +377,11 @@ impl Sim {
     }
 
     fn start(&mut self, place: Place) -> Result<(), String> {
-        let now = self.shared.now();
+        let now = self.world.now();
         let kb = self.found.memory_kb(place);
         let supervisor = &mut self.supervisor;
         let orders = self
-            .shared
+            .world
             .ipc(|ipc| supervisor.start(ipc, place, App(1), kb, Starter::Wearer, now));
         let orders = orders.map_err(|refused| format!("refused: {refused:?}"))?;
         self.carry_out(orders);
@@ -370,94 +392,104 @@ impl Sim {
     pub fn run(mut self, script: &[Step]) -> Run {
         let mut script: VecDeque<Step> = script.iter().copied().collect();
         // The error page stays after the last process, until HOME.
-        while self.any_live() || (self.error_page && !script.is_empty()) {
-            let now = self.shared.now();
+        while self.any_live() || (self.screen.error_page && !script.is_empty()) {
+            let now = self.world.now();
             while script.front().is_some_and(|step| step.0 <= now.0) {
                 if let Some((_, action)) = script.pop_front() {
                     self.act(action);
                 }
             }
-            let woken = self.shared.ipc(|ipc| ipc.expire(now));
+            let woken = self.world.ipc(|ipc| ipc.expire(now));
             self.wake(woken);
             let orders = self.supervisor.expire(now);
             self.carry_out(orders);
             let front = self.live(Slot::Foreground);
-            let paused = front.is_some_and(|id| self.find(id).is_some_and(|p| p.paused));
-            let covered = paused || self.error_page;
+            let paused = front.is_some_and(|id| self.screen.covers(id));
+            let covered = paused || self.screen.error_page;
             // What waited under a page goes up when it closes.
-            if !covered && self.shared.covered.load(Ordering::Relaxed) {
-                let noticed = self.shared.noticed.lock();
+            if !covered && self.world.covered.load(Ordering::Relaxed) {
+                let noticed = self.world.noticed.lock();
                 let mut noticed = noticed.unwrap_or_else(PoisonError::into_inner);
                 for (_, waits) in noticed.iter_mut().flatten() {
                     *waits = false;
                 }
             }
-            self.shared.covered.store(covered, Ordering::Relaxed);
-            for slot in SLOTS {
-                self.slice(slot);
-            }
-            let runnable = self.processes.iter().any(Process::runs);
-            if !self.any_live() && !self.error_page {
-                break;
-            }
+            self.world.covered.store(covered, Ordering::Relaxed);
             // The next time at which something happens without a process.
             let deadlines = [
-                self.shared.ipc(|ipc| ipc.next_deadline()),
+                self.world.ipc(|ipc| ipc.next_deadline()),
                 self.supervisor.next_deadline(),
                 script.front().map(|step| Time(step.0)),
             ];
-            let loads = self.processes.iter().map(|p| p.runner.load_deadline());
-            let next = deadlines.into_iter().chain(loads).flatten().min();
-            let next = match (runnable, next) {
-                (true, _) => now.0 + 1,
-                (false, Some(next)) => next.0.max(now.0 + 1),
-                (false, None) => {
-                    if self.any_live() {
-                        let text = "nothing can happen any more";
-                        self.shared.log.line("system", text);
-                    }
-                    break;
-                }
-            };
-            if next > LIMIT_MS {
-                self.shared
-                    .log
-                    .line("system", "given up, it takes too long");
+            let wake_us = deadlines.into_iter().flatten().min().map(turns::micros);
+            let (front, first) = self.turn(Slot::Foreground, wake_us);
+            let (back, second) = self.turn(Slot::Background0, wake_us);
+            if !self.any_live() && !self.screen.error_page {
                 break;
             }
-            self.shared.now.store(next, Ordering::Relaxed);
+            if !front && !back {
+                // Both rest, until the earlier of their times.
+                let next = [wake_us, first, second].into_iter().flatten().min();
+                let Some(next) = next else {
+                    if self.any_live() {
+                        let text = "nothing can happen any more";
+                        self.world.log.line("system", text);
+                    }
+                    break;
+                };
+                self.world.now_us.fetch_max(next, Ordering::Relaxed);
+            }
+            if self.world.now().0 > LIMIT_MS {
+                self.world.log.line("system", "given up, it takes too long");
+                break;
+            }
         }
         // A run that is given up leaves processes.
-        for process in std::mem::take(&mut self.processes) {
-            self.last_words(process);
+        for slot in SLOTS {
+            if let Some(id) = self.live(slot) {
+                self.last_words(id);
+            }
         }
         let error = script
             .front()
             .map(|(at, _)| format!("the step at {at} ms comes after the end of the run"));
         Run {
-            written: self.shared.log.take(),
+            written: self.world.log.take(),
             error,
         }
     }
 
     /// What is left to say of a process that goes.
-    fn last_words(&self, mut process: Process) {
-        let slot = process.runner.id().slot();
-        if let Some(host) = process.runner.host()
+    fn last_words(&mut self, id: ProcessId) {
+        let owner = self.owner(id.slot());
+        let ran = owner.has_run(id);
+        let Some(runner) = owner.runner(id) else {
+            return;
+        };
+        if let Some(host) = runner.host()
             && !host.platform.line.is_empty()
         {
             host.platform.end_line();
         }
-        if !process.ran {
-            let text = format!("{} ran no instruction", name(slot));
-            self.shared.log.line("system", &text);
+        if !ran {
+            let text = format!("{} ran no instruction", name(id.slot()));
+            self.world.log.line("system", &text);
+        }
+    }
+
+    fn owner(&mut self, slot: Slot) -> &mut Core {
+        match slot {
+            Slot::Foreground => &mut self.front,
+            _ => &mut self.back,
         }
     }
 
     /// The processes that `set` names get a slice again.
     fn wake(&mut self, set: WakeSet) {
-        for process in &mut self.processes {
-            process.ready |= set.contains(process.runner.id().slot());
+        for slot in SLOTS {
+            if set.contains(slot) {
+                self.owner(slot).wake(slot);
+            }
         }
     }
 
@@ -473,7 +505,7 @@ impl Sim {
     }
 
     fn act(&mut self, action: Action) {
-        let now = self.shared.now();
+        let now = self.world.now();
         let slots: &[Slot] = match action {
             Action::Home
             | Action::Pause
@@ -483,10 +515,10 @@ impl Sim {
             Action::StopBack => &[Slot::Background0, Slot::Background1],
         };
         // HOME also closes the error page of a program that has gone.
-        let closes = action == Action::Home && self.error_page;
+        let closes = action == Action::Home && self.screen.error_page;
         if !closes && !slots.iter().any(|&slot| self.live(slot).is_some()) {
             let text = format!("no program for {action:?} at {} ms", now.0);
-            self.shared.log.line("system", &text);
+            self.world.log.line("system", &text);
             return;
         }
         if action == Action::Home {
@@ -515,119 +547,117 @@ impl Sim {
         let Some(id) = self.live(Slot::Foreground) else {
             return;
         };
-        if down && self.find(id).is_some_and(|process| process.paused) {
+        if down && self.screen.covers(id) {
             return;
         }
         // A press without room for it is dropped, and its release with it.
-        let woken = self.shared.ipc(|ipc| ipc.events.button(id, button, down));
+        let woken = self.world.ipc(|ipc| ipc.events.button(id, button, down));
         self.wake(woken.unwrap_or(WakeSet::EMPTY));
     }
 
-    fn find(&mut self, id: ProcessId) -> Option<&mut Process> {
-        self.processes.iter_mut().find(|p| p.runner.id() == id)
-    }
-
-    /// One slice of the process in `slot`, if it has something to do.
-    fn slice(&mut self, slot: Slot) {
-        let Some(id) = self.live(slot) else {
-            return;
-        };
-        let now = self.shared.now();
-        let Some(process) = self.find(id) else {
-            return;
-        };
-        // A load that the drive does not answer has to be given up.
-        let given_up = process.runner.load_deadline();
-        process.ready |= given_up.is_some_and(|end| now >= end);
-        if !process.runs() {
-            return;
-        }
-        let turn = process.runner.slice(FUEL);
-        process.ran |= process.runner.ran();
-        let woken = self.shared.woken.lock();
+    /// Gives the owners what calls of the modules have woken.
+    fn pass_wakes(&mut self) {
+        let woken = self.world.woken.lock();
         let woken = core::mem::replace(
             &mut *woken.unwrap_or_else(PoisonError::into_inner),
             WakeSet::EMPTY,
         );
         self.wake(woken);
-        let Some(process) = self.find(id) else {
-            return;
-        };
-        match turn {
-            Turn::Failing(_) => process.ending = true,
-            // An `on_exit` that waits is still ending.
-            Turn::Waits => process.ready = false,
-            Turn::Finished(_) | Turn::Exited => {
-                process.ready = false;
-                process.ending = false;
+    }
+
+    /// A turn of the owner of `slot`: `false` with its time when it rests.
+    fn turn(&mut self, slot: Slot, wake_us: Option<u64>) -> (bool, Option<u64>) {
+        // Also what a report or an order has woken since the last turn.
+        self.pass_wakes();
+        let mut clock = Clock(self.world.clone());
+        let did = self.owner(slot).turn(&mut clock, wake_us);
+        self.pass_wakes();
+        match did {
+            Did::Ran(said) => {
+                if let Some(said) = said {
+                    self.report(said);
+                }
+                (true, None)
             }
-            Turn::Loaded | Turn::Ran(_) => {}
+            Did::Rest { until_us } => (false, until_us),
         }
-        let now = self.shared.now();
+    }
+
+    fn report(&mut self, said: Report) {
+        let now = self.world.now();
         let supervisor = &mut self.supervisor;
-        let orders = match turn {
-            Turn::Loaded => supervisor.loaded(id),
-            Turn::Failing(cause) => supervisor.failing(id, cause, now),
-            Turn::Ran(slice) => supervisor.slice(id, slice, now),
-            Turn::Waits => supervisor.slice(id, zeniba_core::supervisor::Slice::Alive, now),
-            Turn::Finished(outcome) => supervisor.finished(id, outcome, now),
-            Turn::Exited => supervisor.exited(id),
-        };
-        // `Stale` for a process that an order of this round has ended.
-        self.carry_out(orders.unwrap_or_default());
+        let (orders, closed) = self
+            .world
+            .ipc(|ipc| owner::report(supervisor, ipc, said, now));
+        if let Some(closed) = closed {
+            self.wake(closed.wake);
+        }
+        if let Report::Dropped(id) = said
+            && let Some(end) = self.supervisor.info(id.slot()).last
+        {
+            let text = format!("{} ended: {end:?}", name(id.slot()));
+            self.world.log.line("system", &text);
+        }
+        self.carry_out(orders);
     }
 
     fn carry_out(&mut self, orders: Orders) {
         for order in orders.iter() {
+            let core = match owner::to(order) {
+                To::Screen => {
+                    self.show(order);
+                    continue;
+                }
+                To::Front => Slot::Foreground,
+                To::Back => Slot::Background0,
+            };
             match order {
                 Order::Load {
                     process, arena_kb, ..
-                } => self.load(process, arena_kb),
-                Order::Pause(id) | Order::Resume(id) => {
-                    if let Some(process) = self.find(id) {
-                        process.paused = matches!(order, Order::Pause(_));
-                    }
+                } => {
+                    self.load(process, arena_kb);
+                    continue;
                 }
-                Order::Exit(id, until) => {
-                    let late = self.shared.now() >= until;
-                    let exits = self.find(id).is_some_and(|process| {
-                        let exits = !late && process.runner.exit();
-                        process.ready = exits;
-                        process.ending = exits;
-                        exits
-                    });
-                    if !exits {
-                        let orders = self.supervisor.exited(id);
-                        self.carry_out(orders.unwrap_or_default());
-                    }
-                }
-                Order::Drop(id) => self.drop_process(id),
-                Order::ShowError { cause, .. } => {
-                    self.error_page = true;
-                    let text = format!("error page: {cause:?}");
-                    self.shared.log.line("system", &text);
-                }
-                Order::NoticeFailed { cause, .. } => {
-                    let text = format!("notice: background failed: {cause:?}");
-                    self.shared.log.line("system", &text);
-                }
-                // The page covers the screen, and no wearer answers it.
-                Order::ShowNotResponding { process, .. } => {
-                    let text = format!("not responding: {}", name(process.slot()));
-                    self.shared.log.line("system", &text);
-                    let orders = self.supervisor.pause(process);
-                    self.carry_out(orders.unwrap_or_default());
-                }
-                Order::NoticeGivenUp { .. } => {
-                    let text = "notice: the app is not started any more";
-                    self.shared.log.line("system", text);
-                }
-                Order::WithdrawError => {
-                    self.error_page = false;
-                    self.shared.log.line("system", "error page closed");
-                }
-                Order::WithdrawNotResponding => {}
+                Order::Pause(id) => self.screen.paused = Some(id),
+                Order::Resume(id) if self.screen.covers(id) => self.screen.paused = None,
+                Order::Drop(id) => self.last_words(id),
+                _ => {}
             }
+            let mut clock = Clock(self.world.clone());
+            if let Some(said) = self.owner(core).order(order, &mut clock) {
+                self.report(said);
+            }
+        }
+    }
+
+    /// An order about the screen.
+    fn show(&mut self, order: Order) {
+        match order {
+            Order::ShowError { cause, .. } => {
+                self.screen.error_page = true;
+                let text = format!("error page: {cause:?}");
+                self.world.log.line("system", &text);
+            }
+            Order::NoticeFailed { cause, .. } => {
+                let text = format!("notice: background failed: {cause:?}");
+                self.world.log.line("system", &text);
+            }
+            // The page covers the screen, and no wearer answers it.
+            Order::ShowNotResponding { process, .. } => {
+                let text = format!("not responding: {}", name(process.slot()));
+                self.world.log.line("system", &text);
+                let orders = self.supervisor.pause(process);
+                self.carry_out(orders.unwrap_or_default());
+            }
+            Order::NoticeGivenUp { .. } => {
+                let text = "notice: the app is not started any more";
+                self.world.log.line("system", text);
+            }
+            Order::WithdrawError => {
+                self.screen.error_page = false;
+                self.world.log.line("system", "error page closed");
+            }
+            _ => {}
         }
     }
 
@@ -640,7 +670,7 @@ impl Sim {
         let runner = files(&self.apps, &self.folder).ok().and_then(|files| {
             let machine = Machine {
                 name: name(id.slot()),
-                shared: self.shared.clone(),
+                world: self.world.clone(),
                 files,
                 app: self.folder.clone(),
                 line: Vec::new(),
@@ -659,38 +689,11 @@ impl Sim {
             )
             .ok()
         });
-        match runner {
-            Some(runner) => self.processes.push(Process {
-                runner,
-                ready: true,
-                paused: false,
-                ending: false,
-                ran: false,
-            }),
-            None => {
-                let cause = zeniba_core::supervisor::Cause::NoArena;
-                let orders = self.supervisor.finished(id, Err(cause), self.shared.now());
-                self.carry_out(orders.unwrap_or_default());
-            }
+        // The supervisor gives a core no more processes than it holds.
+        let taken = runner.is_some_and(|runner| self.owner(id.slot()).take(runner).is_ok());
+        if !taken {
+            self.report(Report::Finished(id, Err(Cause::NoArena)));
         }
-    }
-
-    fn drop_process(&mut self, id: ProcessId) {
-        if let Some(at) = self.processes.iter().position(|p| p.runner.id() == id) {
-            let process = self.processes.swap_remove(at);
-            self.last_words(process);
-        }
-        let supervisor = &mut self.supervisor;
-        let dropped = self.shared.ipc(|ipc| supervisor.dropped(ipc, id));
-        let Ok((closed, orders)) = dropped else {
-            return;
-        };
-        self.wake(closed.wake);
-        if let Some(end) = self.supervisor.info(id.slot()).last {
-            let text = format!("{} ended: {end:?}", name(id.slot()));
-            self.shared.log.line("system", &text);
-        }
-        self.carry_out(orders);
     }
 }
 
@@ -713,6 +716,16 @@ mod tests {
         let error = run.ok().and_then(|run| run.error);
         let end = "the step at 50000 ms comes after the end of the run";
         assert_eq!(error.as_deref(), Some(end));
+    }
+
+    /// The clock is that of the simulator alone.
+    #[test]
+    fn a_run_is_the_same_every_time() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/apps/busy-front");
+        let run = || Sim::new(&folder).map(|sim| sim.run(&[]).written);
+        let first = run();
+        assert!(first.as_ref().is_ok_and(|written| !written.is_empty()));
+        assert_eq!(run(), first);
     }
 
     #[test]

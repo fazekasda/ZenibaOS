@@ -1651,3 +1651,26 @@ fn a_grant_for_a_program_without_room_is_refused() {
     assert_eq!(system.output(server), "105\n");
     assert_eq!(system.output(client), "104\n");
 }
+
+/// Each grant is a handle of its own: the buffer stays for the one that still
+/// has it when the maker and the other receiver have closed theirs.
+#[test]
+fn a_buffer_is_granted_to_two_programs() {
+    let service = "import ipc\ns = ipc.serve('pics')\nbuf = ipc.buffer(4)\n\
+                   buf.write(b'abcd')\nbuf.seal()\ni = 0\nwhile i < 2:\n    \
+                   value, call = s.recv()\n    call.reply(buf.grant(call))\n    i += 1\n\
+                   buf.close()\nprint('closed')\nwhile True:\n    s.recv()\n";
+    let long = "import ipc, time\ntime.sleep_ms(1000)\nbuf = ipc.request('pics', 1)\n\
+                time.sleep_ms(3000)\nprint(bytes(buf.view()))\nbuf.close()\n";
+    let short = "import ipc, time\ntime.sleep_ms(2000)\n\
+                 with ipc.request('pics', 2) as buf:\n    print(bytes(buf.view()))\n";
+    let mut system = System::new(&[service, long, short]);
+    let service = system.start(Place::Background, 0);
+    let long = system.start(Place::Background, 1);
+    let short = system.start(Place::Foreground, 2);
+    system.turns(40_000);
+    assert_eq!(system.output(service), "closed\n");
+    assert_eq!(system.output(short), "b'abcd'\n");
+    assert_eq!(system.output(long), "b'abcd'\n");
+    assert_eq!(system.ipc.lock().pool.used(), 0);
+}
