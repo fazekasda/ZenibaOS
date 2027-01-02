@@ -98,7 +98,7 @@ struct Process {
     id: ProcessId,
     life: u32,
     peers: Peers,
-    objects: u32,
+    objects: u64,
     ends: Vec<Object>,
     offers: Vec<(NonZeroU64, usize)>,
     pending: Option<Pending>,

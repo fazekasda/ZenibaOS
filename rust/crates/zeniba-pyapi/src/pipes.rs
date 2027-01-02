@@ -66,6 +66,12 @@ impl Pipes {
         }
     }
 
+    pub(crate) fn reset(&mut self) {
+        let Self { ends, offers } = self;
+        ends.fill(None);
+        offers.fill(None);
+    }
+
     pub(crate) fn end(&self, number: NonZeroU64) -> Option<End> {
         let mut all = self.ends.iter().flatten();
         all.find(|end| end.number == number && !end.closed).copied()

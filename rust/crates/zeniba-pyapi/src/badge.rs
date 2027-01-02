@@ -93,11 +93,9 @@ pub mod zeniba {
                 }
                 if let Some((kind, Some(number))) = parts
                     && kind == <Stream as PyClass>::KIND
+                    && py.ask_as::<ProcessState>()?.peers.writes(number) == Some(true)
                 {
-                    let end = py.ask_as::<ProcessState>()?.peers.pipes.end(number);
-                    if end.and_then(|end| end.writer) == Some(true) {
-                        return Err(py.raise(Error::Raised(object::VALUE_ERROR)));
-                    }
+                    return Err(py.raise(Error::Raised(object::VALUE_ERROR)));
                 }
             }
         }

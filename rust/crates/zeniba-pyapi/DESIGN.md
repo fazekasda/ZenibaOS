@@ -198,7 +198,7 @@ The runner reads the number from the handle that the waiting frame keeps (`Vm::w
 | The offer is | Owner | What ends it |
 | --- | --- | --- |
 | Made, not sent | The `Offer` object of the sender | `close`, a collection: withdraw. The sender ends: `close_all` |
-| In a value with it twice, sent again, sent to another process, published | The sender still | `ValueError` or `TypeError`, nothing is sent |
+| In a value with it twice, sent again, sent to another process, published | The sender still | `ValueError` or `TypeError`, nothing is sent. A call that was answered or dropped already has no process to check against: `reply` withdraws the offer and says `False` |
 | In a request that was refused (`Missing`, `Busy`) | The sender still | It may be sent again |
 | In a queued request, also one that the server looked at and could not make | The request | Timeout, `PeerGone`, a cancel: withdraw |
 | In a reply, not yet taken | The reply | A wait of the client that ends otherwise takes the reply and refuses the offer |
@@ -210,8 +210,9 @@ The runner reads the number from the handle that the waiting frame keeps (`Vm::w
 - A spent offer stays as an object, which cannot be sent again.
 - **Accepting** is by the runner, when it takes the message from `zeniba-core`, which it does once the program has the value (see **Nothing is lost** above). The handle objects are made closed and get their numbers when the whole value has been built, so a build that runs again after `MemoryError` leaves no second owner behind.
 - **A request** with an offer that a `recv` could not make for memory stays queued, offer and all, and the next `recv` gets it whole. **A reply** is taken from `zeniba-core` at once: when its wait ends without the value, what it offers is refused.
-- **`read` and `write`** move one piece of at most 512 bytes in a step, so a `read` may give fewer bytes than were written. `read` allocates its `bytes` before it waits and only fills them after, so it cannot fail once the bytes have left the stream.
-- **`READY`** for a reading end: bytes wait, or the writer has ended and this was not told yet.
+- **`read` and `write`** move one piece of at most 512 bytes in a step, so a `read` may give fewer bytes than were written. `read` allocates its `bytes` before it waits and only fills them after, so it cannot fail once the bytes have left the stream. `read(0)` is `ValueError`. A `read` ended by `KeyboardInterrupt` may have taken bytes, which are then lost: one buffer keeps them for the next `read` of that stream, and a read of another stream takes the buffer.
+- **A `write` takes turns** as a `read` does: only the wait on top moves bytes, so while a call of a function runs, a waiting `write` waits on. A call that closes the stream so ends the `write` with `OSError` before anything has gone, and a `write` that raises has sent nothing.
+- **`READY`** for a reading end: bytes wait, or the writer has ended and this was not told yet. A writing end is `ValueError` in `watch`, also one that has just come.
 - **Test:** `peers/tests.rs` is a seeded model of two processes that make, send, drop, time out, reply, end and collect, which after each step checks that the ends and the pool pages of `zeniba-core` are those of the model.
 
 ## Apps

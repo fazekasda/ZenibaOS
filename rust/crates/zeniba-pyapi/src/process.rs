@@ -204,17 +204,25 @@ pub struct ProcessState {
     /// way.
     next_number: Option<NonZeroU64>,
     operations: u32,
-    /// The objects of `ipc` that have been made.
-    pub(crate) objects: u32,
+    /// The objects of `ipc` that have been made. It is the number of the last
+    /// one, which in 64 bits never comes round to one that is open.
+    pub(crate) objects: u64,
+}
+
+// The state of each slot is static SRAM. Growth past this is to be chosen, not
+// met on the badge.
+const _: () = assert!(core::mem::size_of::<ProcessState>() <= 6 * 1024);
+
+impl Default for ProcessState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ProcessState {
-    #[allow(
-        clippy::inline_always,
-        reason = "built in place, not copied over the stack"
-    )]
-    #[inline(always)]
-    pub(crate) const fn new() -> Self {
+    /// A `const`, so that the image links the state of each slot into its
+    /// place: it is too large to be built on a stack and moved there.
+    pub const fn new() -> Self {
         Self {
             on_exit: None,
             alive: false,
@@ -229,6 +237,38 @@ impl ProcessState {
             operations: 0,
             objects: 0,
         }
+    }
+
+    /// As [`Self::new`], for the next process of the slot, field by field for
+    /// the same reason.
+    pub(crate) fn reset(&mut self) {
+        // Every field is named, so that a new one cannot be forgotten.
+        let Self {
+            on_exit,
+            alive,
+            foreground,
+            name,
+            waits,
+            pending,
+            ticked,
+            turn,
+            peers,
+            next_number,
+            operations,
+            objects,
+        } = self;
+        *on_exit = None;
+        *alive = false;
+        *foreground = true;
+        *name = Short::EMPTY;
+        waits.fill(None);
+        *pending = None;
+        *ticked = true;
+        *turn = 0;
+        peers.reset();
+        *next_number = None;
+        *operations = 0;
+        *objects = 0;
     }
 
     /// The number of a new operation that a function waits for.
@@ -418,9 +458,10 @@ impl ProcessState {
 }
 
 /// The number of the next object of `ipc` after the last one in `last`.
-pub(crate) fn next_object(last: &mut u32) -> NonZeroU64 {
-    *last = last.wrapping_add(1).max(1);
-    NonZeroU64::from(core::num::NonZeroU32::new(*last).unwrap_or(core::num::NonZeroU32::MIN))
+pub(crate) fn next_object(last: &mut u64) -> NonZeroU64 {
+    // A million a second would take 500,000 years.
+    *last = last.saturating_add(1);
+    NonZeroU64::new(*last).unwrap_or(NonZeroU64::MIN)
 }
 
 /// The number of a new object of `zeniba.events` with a tick every `every`
@@ -438,5 +479,23 @@ pub(crate) fn new_events(every: u32) -> NonZeroU64 {
 pub(crate) fn cancel(ipc: &mut Ipc<'_>, timer: Option<TimerId>) {
     if let Some(timer) = timer {
         let _ = ipc.timers.cancel(timer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A number of 32 bits would come round to an end that is still open.
+    #[test]
+    fn the_numbers_of_objects_do_not_come_round_after_32_bits() {
+        let mut last = u64::from(u32::MAX) - 1;
+        let numbers = [
+            next_object(&mut last),
+            next_object(&mut last),
+            next_object(&mut last),
+        ];
+        let first = u64::from(u32::MAX);
+        assert_eq!(numbers.map(NonZeroU64::get), [first, first + 1, first + 2]);
     }
 }

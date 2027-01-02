@@ -77,8 +77,8 @@ pub trait Platform: Any + Send {
 /// start again in each VM.
 pub struct ProcessHost<P> {
     pub platform: P,
-    /// What the modules reach.
-    pub state: ProcessState,
+    /// What the modules reach. It lies apart, as it is large.
+    pub state: &'static mut ProcessState,
     /// Sleeps that have no timer yet.
     sleeps: [Option<Sleep>; SLEEPS],
     /// The end of the last traceback, as a ring from `error_from`.
@@ -91,15 +91,12 @@ pub struct ProcessHost<P> {
 }
 
 impl<P: Platform> ProcessHost<P> {
-    #[allow(
-        clippy::inline_always,
-        reason = "built in place, not copied over the stack"
-    )]
-    #[inline(always)]
-    pub const fn new(platform: P) -> Self {
+    /// `state` may be that of an earlier process, and is cleared.
+    pub fn new(platform: P, state: &'static mut ProcessState) -> Self {
+        state.reset();
         Self {
             platform,
-            state: ProcessState::new(),
+            state,
             sleeps: [None; SLEEPS],
             error: [0; ERROR_TEXT],
             error_from: 0,
@@ -187,11 +184,11 @@ impl<P: Platform> Host for ProcessHost<P> {
     }
 
     fn module_state(&mut self) -> Option<&mut dyn Any> {
-        Some(&mut self.state)
+        Some(&mut *self.state)
     }
 
     fn module_state_ref(&self) -> Option<&dyn Any> {
-        Some(&self.state)
+        Some(&*self.state)
     }
 }
 

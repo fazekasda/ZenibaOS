@@ -363,6 +363,8 @@ pub enum Refused {
     Mode,
     /// The `size` of a stream.
     Size,
+    /// A read of no bytes.
+    Count,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -928,7 +930,8 @@ impl Error {
                 5 => Refused::Itself,
                 6 => Refused::End,
                 7 => Refused::Mode,
-                _ => Refused::Size,
+                8 => Refused::Size,
+                _ => Refused::Count,
             }),
             _ => return None,
         })
